@@ -39,6 +39,7 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
                                     parent_directories,
                                     session_row,
                                     calibration_pickle_name,
+                                    board_thickness=6.0,   # in mm
                                     mirrors=['lm', 'rm']):
 
     if os.path.exists(calibration_pickle_name):
@@ -80,12 +81,16 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
         for v in mirrors:
             m0[v], err = init_mirror(merged, v, cam_intrinsics['mtx'], cam_intrinsics['dist'])
             print(v, "init reflection-consistency error (deg):", np.median(err))
-            pass
 
-            for i, (row, cam) in enumerate(zip(all_rows, cgroup.cameras)):
-                # need to make sure the cameras are in the right order; this should have been checked in the code above
-                all_rows[i] = checkerboard_estimate_pose_rows(cam, row, mirror_board)
-            calibration_data['all_rows'] = all_rows
+        square_size = mirror_boards['left'].board.getSquareLength()
+        Sx, Sy = mirror_boards['left'].board.getChessboardSize()
+        T_AB0 = make_T_AB_prior(square_size, board_thickness, Sx, Sy, flip='lr', W=None, H=None, ax=0.0, ay=0.0, bx=0.0, by=0.0)  # mechanical prior from earlier: R = diag(-1,1,-1), t = [4*SQ, 0, d]
+        T_AB, planes, rms, sol = mirror_bundle_adjust(merged, cam_intrinsics['mtx'], cam_intrinsics['dist'], T_AB0, m0)
+
+            # for i, (row, cam) in enumerate(zip(all_rows, cgroup.cameras)):
+            #     # need to make sure the cameras are in the right order; this should have been checked in the code above
+            #     all_rows[i] = checkerboard_estimate_pose_rows(cam, row, mirror_board)
+            # calibration_data['all_rows'] = all_rows
             # skilled_reaching_io.write_pickle(calibration_pickle_name, calibration_data)
 
     cgroup, error = calibrate_mirror_views(current_cropped_calibration_vids,
@@ -95,9 +100,25 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
                                                                         full_calib_vid_name=full_calib_vid_name)
 
 
-def pose_estimation_2sided_charuco(rows):
-
-    pass
+def make_T_AB_prior(SQ, thickness, SX=4, SY=6, flip="lr",
+                    W=None, H=None, ax=0.0, ay=0.0, bx=0.0, by=0.0):
+    """
+    Mechanical prior for A_T_B (maps side-B board coords into side-A board coords).
+    All lengths in meters. W, H = block width/height (default: pattern fills block).
+    flip = "lr" (turned about vertical axis) or "tb" (turned about horizontal axis).
+    """
+    W = SX * SQ if W is None else W
+    H = SY * SQ if H is None else H
+    T = np.eye(4)
+    if flip == "lr":
+        T[:3, :3] = np.diag([-1.0, 1.0, -1.0])
+        T[:3, 3] = [W - bx - ax, by - ay, thickness]
+    elif flip == "tb":
+        T[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        T[:3, 3] = [bx - ax, H - by - ay, thickness]
+    else:
+        raise ValueError("flip must be 'lr' or 'tb'")
+    return T
 
 
 def to_T(rvec, tvec):
@@ -131,7 +152,7 @@ def init_mirror(frames, view, K, dist, dir_view='dir', F4 = np.diag([-1.0, 1.0, 
     :param K:
     :param dist:
     :param dir_view:
-    :param F4:
+    :param F4: F4 Is a 4×4 Reflection That Flips the Board's x Axis
     :return:
     '''
     ms, rot_err = [], []
@@ -158,16 +179,19 @@ def project_cam(Xc, K, dist):
     uv, _ = cv2.projectPoints(Xc.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), K, dist)
     return uv.reshape(-1, 2)
 
-def init_board_pose(f, T_AB, m, K, dist):
+def init_board_pose(f, T_AB, m, K, dist, dir_view='dir'):
     """C_T_A for one frame, from whichever view is available."""
-    for v, (side, obj, uv) in f.items():
-        if v == "C":
+    for v in f.keys():
+        side = f[v]['side']
+        obj = f[v]['obj_points']
+        uv = f[v]['corners_distorted']
+        if v == dir_view:
             T_CS = pnp(obj, uv, K, dist)
         else:
             G = pnp_mirror(obj, uv, K, dist)
             T_CS = None if G is None else reflection(m[v]) @ G @ F4
         if T_CS is not None:
-            return T_CS if side == "A" else T_CS @ inv(T_AB)
+            return T_CS if side == "left" else T_CS @ np.linalg.inv(T_AB)
     return None
 
 def mirror_bundle_adjust(frames, K, dist, T_AB0, m0, mirrors=("L", "R")):

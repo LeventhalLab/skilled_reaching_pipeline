@@ -12,6 +12,7 @@ import skilled_reaching_calibration
 import navigation_utilities
 import skilled_reaching_io
 
+DEFAULT_COLORS = ["red", "lime", "blue", "yellow", "magenta", "cyan"]
 
 def crop_params_dict_from_df(crop_params_df, session_date, box_num, session_num, view_list=['dir', 'lm', 'rm']):
 
@@ -127,6 +128,83 @@ def crop_folders(video_folder_list, cropped_vids_parent, crop_params, view_list,
                     crop_video(full_vid_path, dest_name, current_crop_params, view_name, filtertype=filtertype, fliplr=fliplr)
 
     return cropped_video_directories
+
+
+def mark_cropped_region(input_path,
+                        output_path,
+                        session_row,
+                        cam_names=['dir','lm','rm'],
+                        colors=None,
+                        thickness=3,
+                        crf=18,
+                        preset="medium",
+                        keep_audio=False):
+
+    rects = []
+    for cam in cam_names:
+        x1 = session_row[cam + '_left'].values[0]
+        x2 = session_row[cam + '_right'].values[0]
+        y1 = session_row[cam + '_top'].values[0]
+        y2 = session_row[cam + '_bottom'].values[0]
+        rects.append([x1, x2, y1, y2])
+
+    colors = colors or []
+    colors = [colors[i] if i < len(colors) else DEFAULT_COLORS[i % len(DEFAULT_COLORS)]
+              for i in range(len(rects))]
+
+    if isinstance(thickness, int):
+        thicknesses = [thickness] * len(rects)
+    else:
+        if len(thickness) != len(rects):
+            raise ValueError("thickness list must match number of rectangles")
+        thicknesses = list(thickness)
+
+    filters = [drawbox_filter(r, c, t) for r, c, t in zip(rects, colors, thicknesses)]
+    filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")  # yuv420p needs even dimensions
+    vf = ",".join(filters)
+
+    raw_h264 = output_path.lower().endswith((".h264", ".264"))
+
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-stats",
+           "-i", input_path,
+           "-vf", vf,
+           "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+           "-pix_fmt", "yuv420p"]
+
+    if raw_h264:
+        cmd += ["-an", "-f", "h264"]            # raw elementary stream, no audio
+    else:
+        if keep_audio:
+            cmd += ["-map", "0:v:0", "-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-an"]
+        cmd += ["-movflags", "+faststart"]
+
+    cmd.append(output_path)
+
+    print("Filter:", vf)
+    subprocess.run(cmd, check=True)
+    print(f"Saved: {output_path}")
+
+
+
+def drawbox_filter(rect, color, thickness):
+    """Convert one (left, right, top, bottom) rectangle to a drawbox filter."""
+    left, right, top, bottom = (float(v) for v in rect)
+    left, right = sorted((left, right))
+    top, bottom = sorted((top, bottom))
+
+    if all(0.0 <= v <= 1.0 for v in (left, right, top, bottom)):
+        # Normalized: let FFmpeg compute pixels from the input width/height
+        x, y = f"iw*{left}", f"ih*{top}"
+        w, h = f"iw*{right - left}", f"ih*{bottom - top}"
+    else:
+        x, y = int(round(left)), int(round(top))
+        w = int(round(right)) - x + 1
+        h = int(round(bottom)) - y + 1
+
+    t = "fill" if thickness == -1 else int(thickness)
+    return f"drawbox=x={x}:y={y}:w={w}:h={h}:color={color}:t={t}"
 
 
 def crop_folders_labgym(video_folder_list, cropped_vids_parent, crop_params, view_list, vidtype='avi', filtertype='mjpeg2jpeg', crop_size=(480, 480)):

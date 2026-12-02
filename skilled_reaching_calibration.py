@@ -6,6 +6,8 @@ import sr_visualization
 import matplotlib.pyplot as plt
 import matplotlib.image as mpimg
 from datetime import datetime
+from scipy.spatial.transform import Rotation as Rot
+from scipy.optimize import least_squares
 import plot_utilities
 import crop_videos
 import os
@@ -21,7 +23,7 @@ import computer_vision_basics as cvb
 import skilled_reaching_io
 from boards import CharucoBoard, Checkerboard, merge_rows, extract_points, extract_rtvecs
 from cameras import Camera, CameraGroup
-from utils import load_pose2d_fnames, get_initial_extrinsics, make_M, get_rtvec, get_connections
+from utils import load_pose2d_fnames, get_initial_extrinsics, make_M, get_rtvec, get_connections, fullpickle2h5
 from anipose_utils import match_dlc_points_from_all_views
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -30,6 +32,192 @@ from pprint import pprint
 import pandas as pd
 import matplotlib
 matplotlib.use('TKAgg')
+
+def calibrate_2sided_mirror_charuco(calibration_vid,
+                                    cam_intrinsics,
+                                    cam_names,
+                                    parent_directories,
+                                    session_row,
+                                    calibration_pickle_name,
+                                    mirrors=['lm', 'rm']):
+
+    if os.path.exists(calibration_pickle_name):
+        calibration_data = pd.read_pickle(calibration_pickle_name)
+        cgroup = calibration_data['cgroup']
+        if 'cgroup_3view' in calibration_data.keys():
+            # overlay_rows_on_calibration_video(calibration_data, full_calib_vid_name, board)
+            cgroup = calibration_data['cgroup_3view']
+
+            # if ('cgroup_3view' in calibration_data.keys()) and ('cgroup_dlc' not in calibration_data.keys()):
+                # check to see if there is deeplabcut point identification for this session
+                # skilled_reaching_calibration.refine_calibration_from_deeplabcut(calibration_pickle_name, parent_directories)
+            return cgroup, None
+
+    else:
+        cgroup = CameraGroup.from_names(cam_names, fisheye=False)
+        for camera in cgroup.cameras:
+            camera.set_camera_matrix(cam_intrinsics['mtx'])
+            camera.set_distortions([np.zeros(5)])
+
+            calibration_data = {'cam_intrinsics': cam_intrinsics,
+                                'cgroup': cgroup,
+                                'session_row': session_row,
+                                'scale_factors': np.zeros(2),
+                                'F': None,
+                                'E': None,
+                                'intrinsics_initialized': True,
+                                'estimated_poses': False,
+                                'extrinsics_initialized': False,
+                                'bundle_adjust_completed': False}
+        mirror_board_left, mirror_board_right = skilled_reaching_calibration.mirror_2sidedboards_from_df(session_row)
+        mirror_boards = {'left': mirror_board_left, 'right': mirror_board_right}
+        if 'all_rows' not in calibration_data.keys():
+            all_rows = get_rows_cropped_2sided_vids(calibration_vid, cam_intrinsics, mirror_boards, parent_directories, cgroup, session_row)
+
+        merged = merge_rows(all_rows, cam_names=cam_names)
+
+        m0 = {}
+        for v in mirrors:
+            m0[v], err = init_mirror(merged, v, cam_intrinsics['mtx'], cam_intrinsics['dist'])
+            print(v, "init reflection-consistency error (deg):", np.median(err))
+            pass
+
+            for i, (row, cam) in enumerate(zip(all_rows, cgroup.cameras)):
+                # need to make sure the cameras are in the right order; this should have been checked in the code above
+                all_rows[i] = checkerboard_estimate_pose_rows(cam, row, mirror_board)
+            calibration_data['all_rows'] = all_rows
+            # skilled_reaching_io.write_pickle(calibration_pickle_name, calibration_data)
+
+    cgroup, error = calibrate_mirror_views(current_cropped_calibration_vids,
+                                                                        cam_intrinsics, mirror_board, cam_names,
+                                                                        parent_directories, session_row,
+                                                                        calibration_pickle_name, is2sided=is2sided,
+                                                                        full_calib_vid_name=full_calib_vid_name)
+
+
+def pose_estimation_2sided_charuco(rows):
+
+    pass
+
+
+def to_T(rvec, tvec):
+    T = np.eye(4)
+    T[:3, :3] = cv2.Rodrigues(np.asarray(rvec, float))[0]
+    T[:3, 3] = np.ravel(tvec)
+    return T
+
+def pnp(obj, uv, K, dist):
+    ok, r, t = cv2.solvePnP(obj, uv, K, dist)
+    return to_T(r, t) if ok else None
+
+def pnp_mirror(obj, uv, K, dist):
+    """Returns G = D @ C_T_side @ F (a proper rigid transform)."""
+    obj_m = obj * np.array([-1.0, 1.0, 1.0])
+    return pnp(obj_m, uv, K, dist)
+
+def reflection(m):
+    d = np.linalg.norm(m)
+    n = m / d
+    D = np.eye(4)
+    D[:3, :3] = np.eye(3) - 2.0 * np.outer(n, n)
+    D[:3, 3] = 2.0 * d * n
+    return D
+
+def init_mirror(frames, view, K, dist, dir_view='dir', F4 = np.diag([-1.0, 1.0, 1.0, 1.0])):
+    '''
+
+    :param frames:
+    :param view:
+    :param K:
+    :param dist:
+    :param dir_view:
+    :param F4:
+    :return:
+    '''
+    ms, rot_err = [], []
+    for f in frames:
+        if dir_view in f and view in f and f[dir_view]['side'] == f[view]['side']:
+            T_CS = pnp(f[dir_view]['obj_points'], f[dir_view]['corners_distorted'], K, dist)
+            G = pnp_mirror(f[view]['obj_points'], f[view]['corners_distorted'], K, dist)
+            if T_CS is None or G is None:
+                continue
+            D = G @ F4 @ np.linalg.inv(T_CS)
+            m = 0.5 * D[:3, 3]
+            ms.append(m)
+            # diagnostic: does D's rotation look like a true reflection?
+            n = m / np.linalg.norm(m)
+            H = np.eye(3) - 2 * np.outer(n, n)
+            rot_err.append(np.degrees(Rot.from_matrix(D[:3, :3] @ H).magnitude()))
+    return np.median(ms, axis=0), np.array(rot_err)
+
+
+def T_from_p(p): return to_T(p[:3], p[3:6])
+def p_from_T(T): return np.r_[cv2.Rodrigues(T[:3, :3])[0].ravel(), T[:3, 3]]
+
+def project_cam(Xc, K, dist):
+    uv, _ = cv2.projectPoints(Xc.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), K, dist)
+    return uv.reshape(-1, 2)
+
+def init_board_pose(f, T_AB, m, K, dist):
+    """C_T_A for one frame, from whichever view is available."""
+    for v, (side, obj, uv) in f.items():
+        if v == "C":
+            T_CS = pnp(obj, uv, K, dist)
+        else:
+            G = pnp_mirror(obj, uv, K, dist)
+            T_CS = None if G is None else reflection(m[v]) @ G @ F4
+        if T_CS is not None:
+            return T_CS if side == "A" else T_CS @ inv(T_AB)
+    return None
+
+def mirror_bundle_adjust(frames, K, dist, T_AB0, m0, mirrors=("L", "R")):
+    T_CA0 = [init_board_pose(f, T_AB0, m0, K, dist) for f in frames]
+    keep = [i for i, T in enumerate(T_CA0) if T is not None]
+    frames = [frames[i] for i in keep]
+    T_CA0 = [T_CA0[i] for i in keep]
+
+    nM = len(mirrors)
+    x0 = np.concatenate([p_from_T(T_AB0)]
+                        + [m0[v] for v in mirrors]
+                        + [p_from_T(T) for T in T_CA0])
+
+    # homogeneous object points, precomputed
+    obs = [{v: (s, np.c_[o, np.ones(len(o))].T, uv) for v, (s, o, uv) in f.items()}
+           for f in frames]
+
+    def residuals(x):
+        T_AB = T_from_p(x[:6])
+        D = {"C": np.eye(4)}
+        for k, v in enumerate(mirrors):
+            D[v] = reflection(x[6 + 3*k: 9 + 3*k])
+        off = 6 + 3 * nM
+        res = []
+        for i, f in enumerate(obs):
+            T_CA = T_from_p(x[off + 6*i: off + 6*i + 6])
+            for v, (side, Ph, uv) in f.items():
+                T_CS = T_CA if side == "A" else T_CA @ T_AB
+                Xc = (D[v] @ T_CS @ Ph)[:3].T
+                res.append((project_cam(Xc, K, dist) - uv).ravel())
+        return np.concatenate(res)
+
+    sol = least_squares(residuals, x0, loss="huber", f_scale=1.0, x_scale="jac")
+
+    T_AB = T_from_p(sol.x[:6])
+    planes = {}
+    for k, v in enumerate(mirrors):
+        m = sol.x[6 + 3*k: 9 + 3*k]
+        planes[v] = (m / np.linalg.norm(m), np.linalg.norm(m))   # (n, d)
+
+    # per-view RMS
+    r = sol.fun.reshape(-1, 2)
+    idx, per_view = 0, {v: [] for v in ("C",) + tuple(mirrors)}
+    for f in obs:
+        for v, (_, Ph, _) in f.items():
+            n = Ph.shape[1]
+            per_view[v].append(r[idx: idx + n]); idx += n
+    rms = {v: float(np.sqrt(np.mean(np.concatenate(e)**2))) for v, e in per_view.items() if e}
+    return T_AB, planes, rms, sol
+
 
 def refine_calibration_from_deeplabcut(calibration_pickle_name, parent_directories, min_conf=0.99):
     expt = os.path.basename(parent_directories['videos_parent'])
@@ -60,7 +248,7 @@ def refine_calibration_from_deeplabcut(calibration_pickle_name, parent_directori
                     # is there already a corresponding .h5 file?
                     h5_out_name = fpickle.split('_full.pickle')[0] + '.h5'
                     if not os.path.exists(h5_out_name):
-                        utils.fullpickle2h5(fpickle, h5_out_name, num_outputs)
+                        fullpickle2h5(fpickle, h5_out_name, num_outputs=1)
                     cam_h5s.append(h5_out_name)
             # new_h5_list = glob.glob(os.path.join(cam_folder_name, h5_out_name))
             h5_list.append(cam_h5s)
@@ -71,7 +259,7 @@ def refine_calibration_from_deeplabcut(calibration_pickle_name, parent_directori
                             'cgroup'))
         # if new_cgroup_name in calibration_data.keys():
         #     continue
-        calibration_data = refine_calibration(calibration_data, h5_list, parent_directories, min_conf=0.99)
+        # calibration_data = refine_calibration(calibration_data, h5_list, parent_directories, min_conf=0.99)
         skilled_reaching_io.write_pickle(calibration_pickle_name, calibration_data)
 
 
@@ -1080,13 +1268,39 @@ def mirror_board_from_df(session_row):
     return mirror_board
 
 
+def mirror_2sidedboards_from_df(session_row):
 
-def create_charuco(squaresX, squaresY, square_length, marker_length, marker_bits=4, dict_size=50, aruco_dict=None, manually_verify=False):
+    square_length = float(session_row['square_length_mirrors'].values[0])
+    nrows = session_row['nrows_mirrors'].values[0]
+    ncols = session_row['ncols_mirrors'].values[0]
+
+    board_type = session_row['board_type_mirrors'].values[0]
+    start_marker_left = session_row['start_marker_left'].values[0]
+    start_marker_right = session_row['start_marker_right'].values[0]
+
+    n_aruco_markers = int(np.ceil((ncols * nrows) / 2))
+    left_board_marker_ids = np.array(range(start_marker_left, start_marker_left + n_aruco_markers))
+    right_board_marker_ids = np.array(range(start_marker_right, start_marker_right + n_aruco_markers))
+
+    marker_length = float(session_row['marker_length_mirrors'].values[0])
+    marker_bits, dict_size = dict_from_boardtype(board_type)
+    mirror_board_left = create_charuco(nrows, ncols, square_length, marker_length, marker_bits=marker_bits,
+                           dict_size=dict_size, ids=left_board_marker_ids)
+    mirror_board_right = create_charuco(nrows, ncols, square_length, marker_length, marker_bits=marker_bits,
+                           dict_size=dict_size, ids=right_board_marker_ids)
+
+    # test to make sure this board matches the calibration board
+
+    return mirror_board_left, mirror_board_right
+
+
+def create_charuco(squaresX, squaresY, square_length, marker_length, marker_bits=4, dict_size=50, aruco_dict=None, ids=None, manually_verify=False):
 
     board = CharucoBoard(int(squaresX), int(squaresY), square_length, marker_length,
                              marker_bits=marker_bits,
                              dict_size=dict_size,
                              aruco_dict=aruco_dict,
+                             ids=ids,
                              manually_verify=manually_verify)
 
     # just to test that the board really looks like the board used for calibration
@@ -1151,12 +1365,14 @@ def write_charuco_image(board, dpi, calib_dir, units='mm'):
     board_dict = board.board.getDictionary()
     dict_size = board_dict.bytesList.shape[0]
     marker_bits = board_dict.markerSize
+    ids = board.get_ids()
 
     fname = '_'.join(['charuco',
                       '{:d}x{:d}'.format(y_total, x_total),
                       '{:d}x{:d}'.format(board.squaresY, board.squaresX),
                       '{:d}'.format(int(board.square_length)),
                       '{:d}'.format(int(board.marker_length)),
+                      'startid{:d}'.format(ids[0]),
                       'DICT',
                       '{:d}x{:d}'.format(marker_bits, marker_bits),
                       '{:d}'.format(dict_size),
@@ -2407,14 +2623,18 @@ def calibrate_mirror_views(cropped_vids, cam_intrinsics, board, cam_names, paren
     if os.path.exists(calibration_pickle_name):
         # calibration_data = skilled_reaching_io.read_pickle(calibration_pickle_name)
         calibration_data = pd.read_pickle(calibration_pickle_name)
+        cgroup = calibration_data['cgroup']
         # working here... check to see if there is a .csv file with points in it for all 3 views; if so, load them and use them for bundle adjustment
-        overlay_rows_on_calibration_video(calibration_data, full_calib_vid_name, board)
-        cgroup = calibration_data['cgroup_3view']
+        if 'cgroup_3view' in calibration_data.keys():
+            # overlay_rows_on_calibration_video(calibration_data, full_calib_vid_name, board)
+            cgroup = calibration_data['cgroup_3view']
 
-        if ('cgroup_3view' in calibration_data.keys()) and ('cgroup_dlc' not in calibration_data.keys()):
-            # check to see if there is deeplabcut point identification for this session
-            skilled_reaching_calibration.refine_calibration_from_deeplabcut(calibration_pickle_name, parent_directories)
-        return cgroup, None
+            # if ('cgroup_3view' in calibration_data.keys()) and ('cgroup_dlc' not in calibration_data.keys()):
+                # check to see if there is deeplabcut point identification for this session
+                # skilled_reaching_calibration.refine_calibration_from_deeplabcut(calibration_pickle_name, parent_directories)
+            return cgroup, None
+        # else:
+        #     pass
     else:
         cgroup = CameraGroup.from_names(cam_names, fisheye=False)
         for camera in cgroup.cameras:
@@ -2463,6 +2683,7 @@ def calibrate_mirror_views(cropped_vids, cam_intrinsics, board, cam_names, paren
         E, F, rot, t, inliers_left, inliers_right = mirror_stereo_cal(stereo_cal_points, cam_intrinsics, view_names=view_names,
                                                                       max_dist_from_epiline=max_dist_from_epiline)
     except:
+        # return cgroup, None
         pass
 
     calibration_data['E'] = E
@@ -2491,57 +2712,66 @@ def calibrate_mirror_views(cropped_vids, cam_intrinsics, board, cam_names, paren
     calibration_data['extrinsics_initialized'] = True
 
     pts_3view = collect_3view_pts(full_calib_vid_name, calibration_data)
+    if pts_3view is not None:
+        cgroup_old = copy.deepcopy(cgroup)
+        # cgroup2 = copy.deepcopy(cgroup)
+        cgroup_3view = copy.deepcopy(cgroup)
+        # cgroup_3view2 = copy.deepcopy(cgroup)
 
-    cgroup_old = copy.deepcopy(cgroup)
-    # cgroup2 = copy.deepcopy(cgroup)
-    cgroup_3view = copy.deepcopy(cgroup)
-    # cgroup_3view2 = copy.deepcopy(cgroup)
-
-    # need to modify extract_points so that outlier points are excluded from bundle adjustment
-    try:
-        imgp, extra = extract_points(merged, mirror_board, cam_names=cam_names, min_cameras=2)
-    except:
-        pass
-    imgp, valid_matches = remove_outlier_imgp(imgp, F, max_dist_from_epiline=max_dist_from_epiline)
-    extra['objp'] = extra['objp'][valid_matches, :]
-    extra['ids'] = extra['ids'][valid_matches]
-    extra['rvecs'] = extra['rvecs'][:, valid_matches, :]
-    extra['tvecs'] = extra['tvecs'][:, valid_matches, :]
-
-    # if not calibration_data['bundle_adjust_completed']:
-        # if one of the views couldn't be calibrated, skip bundle adjustment for now
-    if not np.isnan(calibration_data['E']).any():
-        # error = cgroup.bundle_adjust_iter_fixed_dist(imgp, extra, verbose=verbose)
-        # error = cgroup.bundle_adjust_iter_fixed_intrinsics(imgp, extra, verbose=verbose)
-        error = cgroup.bundle_adjust_iter_fixed_intrinsics_and_cam0(imgp, extra, verbose=verbose, use_jac_sparsity=True)
-        # error2 = cgroup2.bundle_adjust_iter_fixed_intrinsics(imgp, extra, verbose=verbose)
-        # error_3view = cgroup_3view.bundle_adjust_iter_fixed_intrinsics_and_cam0(pts_3view, extra=None, verbose=verbose, use_jac_sparsity=True)
+        # need to modify extract_points so that outlier points are excluded from bundle adjustment
         try:
-            error_3view = cgroup_3view.bundle_adjust_iter_fixed_intrinsics_and_cam0(pts_3view, extra=None, verbose=verbose, use_jac_sparsity=False)
+            imgp, extra = extract_points(merged, mirror_board, cam_names=cam_names, min_cameras=2)
         except:
             pass
-        # using the full Jacobian works better for points visible in all 3 views empirically, and doesn't make the
-        # computations too long because the number of points is small
-        calibration_data['cgroup'] = cgroup
-        calibration_data['cgroup_3view'] = cgroup_3view
-        # calibration_data['cgroup_3view_jsnone'] = cgroup_3view2
-        calibration_data['cgroup_old'] = cgroup_old
-        calibration_data['error'] = error
-        try:
-            calibration_data['error_3view'] = error_3view
-        except:
-            calibration_data['error_3view'] = None
-        # calibration_data['error_3view_jsnone'] = error_3view_jsnone
-        calibration_data['bundle_adjust_completed'] = True
+        imgp, valid_matches = remove_outlier_imgp(imgp, F, max_dist_from_epiline=max_dist_from_epiline)
+        extra['objp'] = extra['objp'][valid_matches, :]
+        extra['ids'] = extra['ids'][valid_matches]
+        extra['rvecs'] = extra['rvecs'][:, valid_matches, :]
+        extra['tvecs'] = extra['tvecs'][:, valid_matches, :]
+
+        # if not calibration_data['bundle_adjust_completed']:
+            # if one of the views couldn't be calibrated, skip bundle adjustment for now
+        if not np.isnan(calibration_data['E']).any():
+            # error = cgroup.bundle_adjust_iter_fixed_dist(imgp, extra, verbose=verbose)
+            # error = cgroup.bundle_adjust_iter_fixed_intrinsics(imgp, extra, verbose=verbose)
+            try:
+                error = cgroup.bundle_adjust_iter_fixed_intrinsics_and_cam0(imgp, extra, verbose=verbose, use_jac_sparsity=True)
+            except:
+                pass
+            # error2 = cgroup2.bundle_adjust_iter_fixed_intrinsics(imgp, extra, verbose=verbose)
+            # error_3view = cgroup_3view.bundle_adjust_iter_fixed_intrinsics_and_cam0(pts_3view, extra=None, verbose=verbose, use_jac_sparsity=True)
+            try:
+                error_3view = cgroup_3view.bundle_adjust_iter_fixed_intrinsics_and_cam0(pts_3view, extra=None, verbose=verbose, use_jac_sparsity=False)
+            except:
+                pass
+            # using the full Jacobian works better for points visible in all 3 views empirically, and doesn't make the
+            # computations too long because the number of points is small
+            calibration_data['cgroup'] = cgroup
+            calibration_data['cgroup_3view'] = cgroup_3view
+            # calibration_data['cgroup_3view_jsnone'] = cgroup_3view2
+            calibration_data['cgroup_old'] = cgroup_old
+            calibration_data['error'] = error
+            try:
+                calibration_data['error_3view'] = error_3view
+            except:
+                calibration_data['error_3view'] = None
+            # calibration_data['error_3view_jsnone'] = error_3view_jsnone
+            calibration_data['bundle_adjust_completed'] = True
+
+            overlay_rows_on_calibration_video(calibration_data, full_calib_vid_name, board)
+
+        else:
+            # todo: manually calibrate if automatic detection didn't work
+            error = None
     else:
-        # todo: manually calibrate if automatic detection didn't work
-        error = None
+        print('corner clicks not completed for {}'.format(os.path.basename(full_calib_vid_name)))
+        cgroup = calibration_data['cgroup']
+        try:
+            error = calibration_data['error']
+        except:
+            error = None
 
     skilled_reaching_io.write_pickle(calibration_pickle_name, calibration_data)
-    overlay_rows_on_calibration_video(calibration_data, full_calib_vid_name, board)
-    # else:
-    #     cgroup = calibration_data['cgroup']
-    #     error = calibration_data['error']
 
     return cgroup, error
 
@@ -2724,12 +2954,16 @@ def collect_3view_pts(full_calib_vid_name, calibration_data):
 
         pts_3view_list = []
         for i_file, csv_file in enumerate(csv_list):
-            csv_metadata = navigation_utilities.parse_frame_csv_name(csv_file)
+            try:
+                csv_metadata = navigation_utilities.parse_frame_csv_name(csv_file)
+            except:
+                pass
             csv_table = pd.read_csv(csv_file)
-            pts_3view_list.append(sort_3view_pts(csv_table, calibration_data, dirview_lims=[400, 1550]))
-
-        pts_3view = np.concatenate(pts_3view_list, axis=1)
-
+            pts_3view_list.append(sort_3view_pts(csv_table, calibration_data, dirview_lims=[300, 1550]))
+        try:
+            pts_3view = np.concatenate(pts_3view_list, axis=1)
+        except:
+            pts_3view = None
     else:
         pts_3view = None
 
@@ -2765,19 +2999,27 @@ def match_3view_pts(pts_ud, calibration_data, dirview_lims=[400, 1500]):
     cam_names = calibration_data['cgroup'].get_names()
     n_cams = len(cam_names)
     p2ds_dict = dict.fromkeys(cam_names)
-    n_viewpts = np.zeros(n_cams)
+    # n_viewpts = np.zeros(n_cams)
+    # instead of setting limits for the direct view, try just sorting by x-values
+    x_sorted_pts_ud = pts_ud[np.argsort(pts_ud[:, 0]), :]
+    pts_per_view = int(np.shape(pts_ud)[0] / n_cams)
     for i_cam, cam in enumerate(cam_names):
         if cam == 'dir':
-            view_bool = np.logical_and(pts_ud[:, 0] > dirview_lims[0], pts_ud[:, 0] < dirview_lims[1])
+            # view_bool = np.logical_and(pts_ud[:, 0] > dirview_lims[0], pts_ud[:, 0] < dirview_lims[1])
+            idx_lims = [pts_per_view, pts_per_view * 2]
         elif cam == 'lm':
-            view_bool = (pts_ud[:, 0] < dirview_lims[0])
+            # view_bool = (pts_ud[:, 0] < dirview_lims[0])
+            idx_lims = [0, pts_per_view]
         elif cam == 'rm':
-            view_bool = (pts_ud[:, 0] > dirview_lims[1])
+            # view_bool = (pts_ud[:, 0] > dirview_lims[1])
+            idx_lims = [pts_per_view * 2, np.shape(pts_ud)[0]]
 
-        p2ds_dict[cam] = pts_ud[view_bool, :]
-        n_viewpts[i_cam] = np.sum(view_bool)
+        # p2ds_dict[cam] = pts_ud[view_bool, :]
+        p2ds_dict[cam] = x_sorted_pts_ud[idx_lims[0] : idx_lims[1], :]
+        # n_viewpts[i_cam] = np.sum(view_bool)
 
-    n_matchedpairs = int(min(n_viewpts))
+    # n_matchedpairs = int(min(n_viewpts))
+    n_matchedpairs = pts_per_view
     p2ds_array = np.empty((n_cams, n_matchedpairs, 2))
     p2ds_array[:] = np.nan
 
@@ -3040,9 +3282,6 @@ def find_supporting_lines(pts1, pts2):
 
 def rows_from_csvs(csv_list, board, cam_intrinsics, cgroup, n_views=3, dirview_lims=[400, 1550]):
     # board_size = np.array(board.get_size())
-
-
-
     calibration_data = {'cam_intrinsics': cam_intrinsics,
                         'cgroup': cgroup
                         }
@@ -3073,8 +3312,8 @@ def rows_from_csvs(csv_list, board, cam_intrinsics, cgroup, n_views=3, dirview_l
         frame_corners = np.array((csv_table['X'], csv_table['Y'])).T
         n_pts = np.shape(frame_corners)[0]
 
-        # frame_corners_ud = cv2.undistortPoints(frame_corners, cam_intrinsics['mtx'], cam_intrinsics['dist'])
-        # frame_corners_ud = cvb.unnormalize_points(frame_corners_ud, cam_intrinsics['mtx'])
+        frame_corners_ud = cv2.undistortPoints(frame_corners, cam_intrinsics['mtx'], cam_intrinsics['dist'])
+        frame_corners_ud = cvb.unnormalize_points(frame_corners_ud, cam_intrinsics['mtx'])
 
         dirview_bool = np.logical_and(frame_corners[:, 0] > dirview_lims[0], frame_corners[:, 0] < dirview_lims[1])
         dir_corners = frame_corners[dirview_bool, :]
@@ -3097,13 +3336,15 @@ def rows_from_csvs(csv_list, board, cam_intrinsics, cgroup, n_views=3, dirview_l
         # mirr_corners = frame_corners[pts_per_view:, :]
         # do the next points belong to the left mirror or right mirror view?
         if mirr_corners[0, 0] < dir_corners[0, 0]:
-        # if frame_corners[pts_per_view, 0] < frame_corners[pts_per_view - 1, 0]:
             # must be the left mirror
             mirror_view_idx = 1
         else:
             mirror_view_idx = 2
 
+        # sorted_dir_corners, sorted_lmirr_corners, sorted_rmirr_corners = match_mirror_csv_points(frame_corners, n_views=3)
         dir_corners, mirr_corners, matched_ids = match_mirror_points(dir_corners, mirr_corners, board)
+        if dir_corners is None:
+            raise ValueError('could not match points for {}'.format(csv_file))
         # dir_ids and mirr_ids would be the same since the points have been matched
         # rearrange the matched points so that they go left to right, top to bottom in the direct view; right to left and top to bottom in the mirror
         # then the ids should just be 0 to pts_per_view-1
@@ -3126,6 +3367,7 @@ def rows_from_csvs(csv_list, board, cam_intrinsics, cgroup, n_views=3, dirview_l
 
         dir_filled_ud = dir_corners_ud    # not sure what "filled" is, but it seems to work with anipose
         mirr_filled_ud = mirr_corners_ud
+
         ids = np.arange(pts_per_view)
         dir_row = {'framenum': csv_metadata['framenum'],
                    'corners': dir_corners_ud,
@@ -3149,6 +3391,60 @@ def rows_from_csvs(csv_list, board, cam_intrinsics, cgroup, n_views=3, dirview_l
         all_rows[mirror_view_idx].append(mirr_row)
 
     return all_rows, size
+
+
+def get_rows_cropped_2sided_vids(calibration_vid, cam_intrinsics, boards, parent_directories, cgroup, session_row, is2sided=False, skip=1):
+    all_rows = []
+    # check to see if there is a folder with individual images and a .csv file with points marked in fiji
+    # csv_list = navigation_utilities.check_for_calibration_csvs(cropped_vids[0], parent_directories)
+    cams = cgroup.get_names()
+    n_views = len(cams)
+    # if len(csv_list) > 0:
+    #     all_rows, size = rows_from_csvs(csv_list, boards, cam_intrinsics, cgroup, n_views=n_views)
+    # else:
+    for i_cam, cam in enumerate(cams):
+        # rows_cam = []
+        # orig_cal_vid = navigation_utilities.find_original_calibration_from_cropped_vid(cropped_vid, parent_directories)
+
+        # camera = cgroup.cameras[i_cam]
+        rows, size = detect_fullvideo_pts(calibration_vid, cam, cam_intrinsics, boards, session_row, skip=skip)
+
+        # cropped_vid_metadata = navigation_utilities.parse_cropped_calibration_video_name(cropped_vid)
+        # undistort the points in the rows list
+        # translate points back to full frame, then undistort and unnormalize
+        for i_row, row in enumerate(rows):
+            if np.shape(row['corners_distorted'])[0] != len(row['ids']):
+                continue
+            # orig_coord_x = row['corners'][:, :, 0] + cropped_vid_metadata['crop_params'][0]
+            # orig_coord_y = row['corners'][:, :, 1] + cropped_vid_metadata['crop_params'][2]
+            # orig_coord = np.hstack((orig_coord_x, orig_coord_y))
+
+            # not sure what the difference is between 'filled' and 'corners' in each row dictionary, just trying to make
+            # this work with anipose
+            # orig_filled_x = row['filled'][:, :, 0] + cropped_vid_metadata['crop_params'][0]
+            # orig_filled_y = row['filled'][:, :, 1] + cropped_vid_metadata['crop_params'][2]
+            # orig_filled = np.hstack((orig_filled_x, orig_filled_y))
+
+            orig_ud_norm = cv2.undistortPoints(row['corners_distorted'], cam_intrinsics['mtx'], cam_intrinsics['dist'])
+            # orig_ud_norm = cv2.undistortPoints(orig_filled, cam_intrinsics['mtx'], cam_intrinsics['dist'])
+            corners_ud = cvb.unnormalize_points(orig_ud_norm, cam_intrinsics['mtx'])
+
+            # filled_ud_norm = cv2.undistortPoints(orig_filled, cam_intrinsics['mtx'], cam_intrinsics['dist'])
+            # filled_ud = cvb.unnormalize_points(filled_ud_norm, cam_intrinsics['mtx'])
+            filled_ud = corners_ud   # not clear on the difference between filled_ud and corners_ud
+
+            corners_ud = np.expand_dims(corners_ud, 1)
+            filled_ud = np.expand_dims(filled_ud, 1)
+
+            rows[i_row]['corners'] = copy.deepcopy(corners_ud)
+            rows[i_row]['filled'] = filled_ud
+
+        all_rows.append(rows)
+
+    # put in a catch here if the number of points detected is too low
+    # check_detections(board, all_rows, cropped_vids, full_calib_vid_name, cam_intrinsics)
+
+    return all_rows
 
 
 def get_rows_cropped_vids(cropped_vids, cam_intrinsics, board, parent_directories, cgroup, is2sided=False, skip=20, full_calib_vid_name=None):
@@ -3591,7 +3887,17 @@ def deskew_cboard(corners):
 
     deskewed_pts = np.squeeze(cv2.perspectiveTransform(mean_subtracted_corners.reshape(-1, 1, 2), matrix))
 
+    # deskewed_pts = deskewed_pts + np.mean(corners, axis=0)
+
     return deskewed_pts
+
+
+def find_row_breaks(sorted_y, n_rows):
+    y_diff = np.diff(sorted_y)
+    # indices of the n_rows-1 largest gaps, in ascending order of position
+    break_idx = np.sort(np.argsort(y_diff)[-(n_rows - 1):]) if n_rows > 1 else np.array([], dtype=int)
+    break_coord = (sorted_y[break_idx] + sorted_y[break_idx + 1]) / 2
+    return break_coord
 
 
 def match_deskewed_points(deskewed_dir_corners, deskewed_mirr_corners):
@@ -3608,46 +3914,180 @@ def match_deskewed_points(deskewed_dir_corners, deskewed_mirr_corners):
 
     # find gaps in x and y directions
     sorted_dir_y = np.sort(deskewed_dir_corners[:,1])
-    dir_y_diff = np.diff(sorted_dir_y)
-    dir_y_thresh = np.mean((max(dir_y_diff), min(dir_y_diff)))
-    dir_y_break_idx = np.where(dir_y_diff > dir_y_thresh)[0]
-    dir_y_break_coord = (sorted_dir_y[dir_y_break_idx] + sorted_dir_y[dir_y_break_idx + 1]) / 2
+    # dir_y_diff = np.diff(sorted_dir_y)
+    # dir_y_thresh = np.mean((max(dir_y_diff), min(dir_y_diff)))
+    # dir_y_break_idx = np.where(dir_y_diff > dir_y_thresh)[0]
+    # dir_y_break_coord = (sorted_dir_y[dir_y_break_idx] + sorted_dir_y[dir_y_break_idx + 1]) / 2
+    dir_y_break_coord = find_row_breaks(sorted_dir_y, n_dir_rows)
 
     sorted_mirr_y = np.sort(deskewed_mirr_corners[:,1])
-    mirr_y_diff = np.diff(sorted_mirr_y)
-    mirr_y_thresh = np.mean((max(mirr_y_diff), min(mirr_y_diff)))
-    mirr_y_break_idx = np.where(mirr_y_diff > mirr_y_thresh)[0]
-    mirr_y_break_coord = (sorted_mirr_y[mirr_y_break_idx] + sorted_mirr_y[mirr_y_break_idx + 1]) / 2
+    # mirr_y_diff = np.diff(sorted_mirr_y)
+    # mirr_y_thresh = np.mean((max(mirr_y_diff), min(mirr_y_diff)))
+    # mirr_y_break_idx = np.where(mirr_y_diff > mirr_y_thresh)[0]
+    # mirr_y_break_coord = (sorted_mirr_y[mirr_y_break_idx] + sorted_mirr_y[mirr_y_break_idx + 1]) / 2
+    mirr_y_break_coord = find_row_breaks(sorted_mirr_y, n_dir_rows)
 
     row_start_pt_idx = 0
-    dir_pts_idx = np.zeros(n_pts)
-    mirr_pts_idx = np.zeros(n_pts)
-    for i_row in range(n_dir_rows):
+    dir_pts_idx = np.zeros(n_pts, dtype=int)
+    mirr_pts_idx = np.zeros(n_pts, dtype=int)
 
+    for i_row in range(n_dir_rows):
         if i_row == 0:
             dir_row_bool = deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row]
             mirr_row_bool = deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row]
         elif i_row < n_dir_rows - 1:
-            dir_row_bool = np.logical_and(deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row], deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row-1])
+            dir_row_bool = np.logical_and(deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row],
+                                          deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row - 1])
             mirr_row_bool = np.logical_and(deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row],
-                                          deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1])
+                                           deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1])
         else:
-            dir_row_bool = deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row-1]
-            mirr_row_bool = deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row-1]
+            dir_row_bool = deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row - 1]
+            mirr_row_bool = deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1]
 
         dir_row_idx = np.nonzero(dir_row_bool)[0]
         mirr_row_idx = np.nonzero(mirr_row_bool)[0]
-        dir_row_pts = deskewed_dir_corners[dir_row_bool, :]
-        mirr_row_pts = deskewed_mirr_corners[mirr_row_bool, :]
+
+        if len(dir_row_idx) != len(mirr_row_idx):
+            # rows don't match up between direct and mirror view; bail or handle explicitly
+            return None, None, None
+
+        n_row_pts = len(dir_row_idx)
+        dir_row_pts = deskewed_dir_corners[dir_row_idx, :]
+        mirr_row_pts = deskewed_mirr_corners[mirr_row_idx, :]
 
         sorted_dir_idx = np.argsort(dir_row_pts[:, 0])
-        sorted_mirr_idx = np.argsort(mirr_row_pts[:, 0])
-        sorted_mirr_idx = np.flip(sorted_mirr_idx)
+        sorted_mirr_idx = np.flip(np.argsort(mirr_row_pts[:, 0]))
 
-        dir_pts_idx[row_start_pt_idx:row_start_pt_idx + n_dir_cols] = dir_row_idx[sorted_dir_idx]
-        mirr_pts_idx[row_start_pt_idx:row_start_pt_idx + n_mirr_cols] = mirr_row_idx[sorted_mirr_idx]
+        dir_pts_idx[row_start_pt_idx:row_start_pt_idx + n_row_pts] = dir_row_idx[sorted_dir_idx]
+        mirr_pts_idx[row_start_pt_idx:row_start_pt_idx + n_row_pts] = mirr_row_idx[sorted_mirr_idx]
+        row_start_pt_idx += n_row_pts
 
-        row_start_pt_idx += n_dir_cols
+    # row_start_pt_idx = 0
+    # dir_pts_idx = np.zeros(n_pts)
+    # mirr_pts_idx = np.zeros(n_pts)
+    # for i_row in range(n_dir_rows):
+    #
+    #     if i_row == 0:
+    #         dir_row_bool = deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row]
+    #         mirr_row_bool = deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row]
+    #     elif i_row < n_dir_rows - 1:
+    #         dir_row_bool = np.logical_and(deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row], deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row-1])
+    #         mirr_row_bool = np.logical_and(deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row],
+    #                                       deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1])
+    #     else:
+    #         dir_row_bool = deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row-1]
+    #         mirr_row_bool = deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row-1]
+    #
+    #     dir_row_idx = np.nonzero(dir_row_bool)[0]
+    #     mirr_row_idx = np.nonzero(mirr_row_bool)[0]
+    #     dir_row_pts = deskewed_dir_corners[dir_row_bool, :]
+    #     mirr_row_pts = deskewed_mirr_corners[mirr_row_bool, :]
+    #
+    #     sorted_dir_idx = np.argsort(dir_row_pts[:, 0])
+    #     sorted_mirr_idx = np.argsort(mirr_row_pts[:, 0])
+    #     sorted_mirr_idx = np.flip(sorted_mirr_idx)
+    #
+    #     dir_pts_idx[row_start_pt_idx:row_start_pt_idx + n_dir_cols] = dir_row_idx[sorted_dir_idx]
+    #     mirr_pts_idx[row_start_pt_idx:row_start_pt_idx + n_mirr_cols] = mirr_row_idx[sorted_mirr_idx]
+    #     row_start_pt_idx += n_dir_cols
+
+    dir_ids = np.array(range(n_pts))   # point ids should start at 0 then increase left to right in the direct view and wrap to the next column
+    dir_pts_idx = dir_pts_idx.astype(int)
+    mirr_pts_idx = mirr_pts_idx.astype(int)
+
+    return dir_pts_idx, mirr_pts_idx, dir_ids
+
+
+def match_deskewed_csv_points(deskewed_dir_corners, deskewed_mirr_corners):
+
+    n_dir_cols, n_dir_rows = board_size_from_deskewed_corners(deskewed_dir_corners)
+    n_mirr_cols, n_mirr_rows = board_size_from_deskewed_corners(deskewed_mirr_corners)
+
+    n_pts = np.shape(deskewed_dir_corners)[0]
+
+    if (n_dir_cols != n_mirr_cols) or (n_dir_rows != n_mirr_rows):
+        # the patterns don't match in the direct and mirror views
+        # can add an exception here
+        return None, None, None
+
+    # find gaps in x and y directions
+    sorted_dir_y = np.sort(deskewed_dir_corners[:,1])
+    # dir_y_diff = np.diff(sorted_dir_y)
+    # dir_y_thresh = np.mean((max(dir_y_diff), min(dir_y_diff)))
+    # dir_y_break_idx = np.where(dir_y_diff > dir_y_thresh)[0]
+    # dir_y_break_coord = (sorted_dir_y[dir_y_break_idx] + sorted_dir_y[dir_y_break_idx + 1]) / 2
+    dir_y_break_coord = find_row_breaks(sorted_dir_y, n_dir_rows)
+
+    sorted_mirr_y = np.sort(deskewed_mirr_corners[:,1])
+    # mirr_y_diff = np.diff(sorted_mirr_y)
+    # mirr_y_thresh = np.mean((max(mirr_y_diff), min(mirr_y_diff)))
+    # mirr_y_break_idx = np.where(mirr_y_diff > mirr_y_thresh)[0]
+    # mirr_y_break_coord = (sorted_mirr_y[mirr_y_break_idx] + sorted_mirr_y[mirr_y_break_idx + 1]) / 2
+    mirr_y_break_coord = find_row_breaks(sorted_mirr_y, n_dir_rows)
+
+    row_start_pt_idx = 0
+    dir_pts_idx = np.zeros(n_pts, dtype=int)
+    mirr_pts_idx = np.zeros(n_pts, dtype=int)
+
+    for i_row in range(n_dir_rows):
+        if i_row == 0:
+            dir_row_bool = deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row]
+            mirr_row_bool = deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row]
+        elif i_row < n_dir_rows - 1:
+            dir_row_bool = np.logical_and(deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row],
+                                          deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row - 1])
+            mirr_row_bool = np.logical_and(deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row],
+                                           deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1])
+        else:
+            dir_row_bool = deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row - 1]
+            mirr_row_bool = deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1]
+
+        dir_row_idx = np.nonzero(dir_row_bool)[0]
+        mirr_row_idx = np.nonzero(mirr_row_bool)[0]
+
+        if len(dir_row_idx) != len(mirr_row_idx):
+            # rows don't match up between direct and mirror view; bail or handle explicitly
+            return None, None, None
+
+        n_row_pts = len(dir_row_idx)
+        dir_row_pts = deskewed_dir_corners[dir_row_idx, :]
+        mirr_row_pts = deskewed_mirr_corners[mirr_row_idx, :]
+
+        sorted_dir_idx = np.argsort(dir_row_pts[:, 0])
+        sorted_mirr_idx = np.flip(np.argsort(mirr_row_pts[:, 0]))
+
+        dir_pts_idx[row_start_pt_idx:row_start_pt_idx + n_row_pts] = dir_row_idx[sorted_dir_idx]
+        mirr_pts_idx[row_start_pt_idx:row_start_pt_idx + n_row_pts] = mirr_row_idx[sorted_mirr_idx]
+        row_start_pt_idx += n_row_pts
+
+    # row_start_pt_idx = 0
+    # dir_pts_idx = np.zeros(n_pts)
+    # mirr_pts_idx = np.zeros(n_pts)
+    # for i_row in range(n_dir_rows):
+    #
+    #     if i_row == 0:
+    #         dir_row_bool = deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row]
+    #         mirr_row_bool = deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row]
+    #     elif i_row < n_dir_rows - 1:
+    #         dir_row_bool = np.logical_and(deskewed_dir_corners[:, 1] < dir_y_break_coord[i_row], deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row-1])
+    #         mirr_row_bool = np.logical_and(deskewed_mirr_corners[:, 1] < mirr_y_break_coord[i_row],
+    #                                       deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row - 1])
+    #     else:
+    #         dir_row_bool = deskewed_dir_corners[:, 1] > dir_y_break_coord[i_row-1]
+    #         mirr_row_bool = deskewed_mirr_corners[:, 1] > mirr_y_break_coord[i_row-1]
+    #
+    #     dir_row_idx = np.nonzero(dir_row_bool)[0]
+    #     mirr_row_idx = np.nonzero(mirr_row_bool)[0]
+    #     dir_row_pts = deskewed_dir_corners[dir_row_bool, :]
+    #     mirr_row_pts = deskewed_mirr_corners[mirr_row_bool, :]
+    #
+    #     sorted_dir_idx = np.argsort(dir_row_pts[:, 0])
+    #     sorted_mirr_idx = np.argsort(mirr_row_pts[:, 0])
+    #     sorted_mirr_idx = np.flip(sorted_mirr_idx)
+    #
+    #     dir_pts_idx[row_start_pt_idx:row_start_pt_idx + n_dir_cols] = dir_row_idx[sorted_dir_idx]
+    #     mirr_pts_idx[row_start_pt_idx:row_start_pt_idx + n_mirr_cols] = mirr_row_idx[sorted_mirr_idx]
+    #     row_start_pt_idx += n_dir_cols
 
     dir_ids = np.array(range(n_pts))   # point ids should start at 0 then increase left to right in the direct view and wrap to the next column
     dir_pts_idx = dir_pts_idx.astype(int)
@@ -3786,13 +4226,19 @@ def match_mirror_points_3views(dir_corners,mirr_corners, board, dir_max_dist_fro
                     pass
 
                 # m_maxdist, n_maxdist = (mirr_dir_distance == np.max(mirr_dir_distance)).nonzero()  # m is the row, n the column where the maximum is
-                mindist_dirpt = remaining_dir_corners[dir_candidates[m_mindist], :]
+                try:
+                    mindist_dirpt = remaining_dir_corners[dir_candidates[m_mindist], :]
+                except:
+                    pass
                 mindist_mirrpt = remaining_mirr_corners[mirr_candidates[n_mindist], :]
 
                 # maxdist_dirpt = remaining_dir_corners[dir_candidates[m_maxdist], :]
                 # maxdist_mirrpt = remaining_mirr_corners[mirr_candidates[n_maxdist], :]
 
-                mir_mindist_row = np.where(np.all(mirr_corners == mindist_mirrpt, axis=1))[0][0]
+                try:
+                    mir_mindist_row = np.where(np.all(mirr_corners == mindist_mirrpt, axis=1))[0][0]
+                except:
+                    pass
                 dir_mindist_row = np.where(np.all(dir_corners == mindist_dirpt, axis=1))[0][0]
 
                 # mir_maxdist_row = np.where(np.all(mirr_corners == maxdist_mirrpt, axis=1))[0][0]
@@ -3805,7 +4251,10 @@ def match_mirror_points_3views(dir_corners,mirr_corners, board, dir_max_dist_fro
                 # match_idx[n_matches, 1] = dir_maxdist_row
                 # n_matches += 1
 
-                remaining_dir_row = np.where(np.all(remaining_dir_corners == mindist_dirpt, axis=1))[0][0]
+                try:
+                    remaining_dir_row = np.where(np.all(remaining_dir_corners == mindist_dirpt, axis=1))[0][0]
+                except:
+                    pass
                 remaining_mirr_row = np.where(np.all(remaining_mirr_corners == mindist_mirrpt, axis=1))[0][0]
 
                 # remove the rows that were just matched
@@ -3834,14 +4283,41 @@ def match_mirror_points(dir_corners, mirr_corners, board, dir_max_dist_from_line
     deskewed_dir_corners = deskew_cboard(dir_corners)
     deskewed_mirr_corners = deskew_cboard(mirr_corners)
 
-    try:
-        dir_corners_idx, mirr_corners_idx, dir_ids = match_deskewed_points(deskewed_dir_corners, deskewed_mirr_corners)
-    except:
-        pass
+    dir_corners_idx, mirr_corners_idx, dir_ids = match_deskewed_points(deskewed_dir_corners, deskewed_mirr_corners)
+
     matched_dir_corners = dir_corners[dir_corners_idx, :]
     matched_mirr_corners = mirr_corners[mirr_corners_idx, :]
 
     return matched_dir_corners, matched_mirr_corners, dir_ids
+
+
+def match_mirror_csv_points(all_corners, n_views=3):
+
+    pts_per_view = (np.shape(all_corners)[0] / n_views)
+    if pts_per_view != int(pts_per_view):
+        print('mismatched numbers of points for direct and mirror views')
+        return None, None, None
+    pts_per_view = int(pts_per_view)
+    x_sorted_idx = np.argsort(all_corners[:, 0])
+    left_mirr_corners = all_corners[x_sorted_idx[:pts_per_view], :]
+    right_mirr_corners = all_corners[x_sorted_idx[-pts_per_view:], :]
+    dir_corners = all_corners[x_sorted_idx[pts_per_view:2*pts_per_view], :]
+    deskewed_dir_corners = deskew_cboard(dir_corners)
+    deskewed_lmirr_corners = deskew_cboard(left_mirr_corners)
+    deskewed_rmirr_corners = deskew_cboard(right_mirr_corners)
+
+    dir_corners_idx_left, lmirr_corners_idx, dir_ids_left = match_deskewed_csv_points(deskewed_dir_corners, deskewed_lmirr_corners)
+    dir_corners_idx_right, rmirr_corners_idx, dir_ids_right = match_deskewed_csv_points(deskewed_dir_corners,
+                                                                            deskewed_rmirr_corners)
+    matched_dir_corners = dir_corners[dir_corners_idx_left, :]
+    matched_lmirr_corners = left_mirr_corners[lmirr_corners_idx, :]
+    matched_rmirr_corners = np.zeros((pts_per_view, 2))
+    for i_pt in range(pts_per_view):
+        # find the index of this direct corner in dir_corners_idx_right
+        right_corner_idx = np.where(dir_corners_idx_right == dir_corners_idx_left[i_pt])[0]
+        matched_rmirr_corners[i_pt, :] = right_mirr_corners[rmirr_corners_idx[right_corner_idx], :]
+
+    return matched_dir_corners, matched_lmirr_corners, matched_rmirr_corners
 
 
 def find_top_left_corner(corners):
@@ -3995,7 +4471,82 @@ def find_pt_ids(corners, board):
         ax.text(corner[0], corner[1], '{:d}'.format(pt_ids[i_corner]))
     ax.invert_yaxis()
 
+def detect_fullvideo_pts(calibration_vid, cam, cam_intrinsics, boards, session_row, prefix=None, skip=20, progress=True, min_rows_detected=20, mirrors=['lm', 'rm']):
+    cap = cv2.VideoCapture(calibration_vid)
 
+    _, cvid_name = os.path.split(calibration_vid)
+
+    if not cap.isOpened():
+        raise FileNotFoundError(f'missing video file "{calibration_vid}"')
+
+    length = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    size = (w, h)
+
+    if length < 10:
+        length = int(1e9)
+        progress = False
+    rows = []
+
+    go = int(skip / 2)
+
+    if progress:
+        it = trange(length, ncols=70)
+    else:
+        it = range(length)
+
+    for framenum in it:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if framenum % skip != 0 and go <= 0:
+            continue
+
+        frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # crop the frame
+        cam_crop_borders = [session_row[cam + '_left'].values[0],
+                            session_row[cam + '_top'].values[0],
+                            session_row[cam + '_right'].values[0],
+                            session_row[cam + '_bottom'].values[0]]
+        w = cam_crop_borders[2] - cam_crop_borders[0]
+        crop = frame_gray[cam_crop_borders[1]:cam_crop_borders[3], cam_crop_borders[0]:cam_crop_borders[2]]
+        if cam in mirrors:
+            crop = cv2.flip(crop, 1)
+        best = None
+        for side, board in boards.items():
+            r = detect_charuco(crop, board.board)
+            if r and (best is None or len(r[0]) > len(best[1])):
+                best = (side, *r)
+        if best is None:
+            continue
+        side, obj, uv, charuco_ids = best
+        uv = uv.copy()
+        if cam in mirrors:
+            uv[:, 0] = w - uv[:, 0]
+        uv[:, 0] += cam_crop_borders[0]
+        uv[:, 1] += cam_crop_borders[1]
+
+        if prefix is None:
+            key = framenum
+        else:
+            key = (prefix, framenum)
+        go = int(skip / 2)
+        row = {'framenum': key, 'side': side, 'corners_distorted': uv, 'ids': charuco_ids, 'obj_points': obj}  # "side" is a string representing which board was seen
+        rows.append(row)
+
+        go = max(0, go - 1)
+
+    return rows, size
+
+
+def detect_charuco(gray, board, min_corners=6):
+    det = cv2.aruco.CharucoDetector(board)
+    ch_corners, ch_ids, _, _ = det.detectBoard(gray)
+    if ch_ids is None or len(ch_ids) < min_corners:
+        return None
+    obj, img = board.matchImagePoints(ch_corners, ch_ids)
+    return obj.reshape(-1, 3), img.reshape(-1, 2), ch_ids
 
 
 def detect_video_pts(calibration_video, board, camera, is2sided=False, prefix=None, skip=20, progress=True, min_rows_detected=20):

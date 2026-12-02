@@ -12,6 +12,7 @@ import toml
 import cv2
 import sys
 import deeplabcut
+import numpy as np
 from boards import CharucoBoard, Checkerboard
 from cameras import Camera, CameraGroup
 import train_autoencoder
@@ -303,6 +304,8 @@ def calibrate_all_sessions(parent_directories,
     for ratID in ratIDs:
         if ratID not in expt_ratIDs:
             continue
+        print('calibrations for rat {}'.format(ratID))
+
         rat_md_df = calibration_metadata_df[ratID]
 
         num_sessions = len(rat_md_df)
@@ -558,34 +561,39 @@ def initialize_analysis_params(experiment_list=('dLight', 'GRABAch-rDA', 'sr6OHD
 
 if __name__ == '__main__':
 
-    experiment_list = ['dLight', 'sr6OHDA', 'PavcaMotorflex', 'DYT1', 'GRABAch-rDA']
+    experiment_list = ['dLight', 'PavcaMotorflex', 'DYT1', 'sr6OHDA', 'GRABAch-rDA']
     # experiment_list = ['DYT1', 'PavcaMotorflex']
-    # experiment_list = ['dLight', 'DYT1'] # ['PavcaMotorflex', 'GRABAch-rDA']
+    # experiment_list = ['PavcaMotorflex'] # ['PavcaMotorflex', 'GRABAch-rDA']
     rats_to_analyze = [468, 469, 470, 471, 482, 486, 487, 514,
-                       519, 520, 521, 522, 528, 530, 532, 533, 534, 535, 536, 537, 548, 549, 551,
+                       519, 520, 521, 522, 528, 530, 548, 549, 551,
                        553, 554, 555, 556, 558, 561, 562, 565, 568, 575, 576, 577, 578, 579, 580, 581, 582, 585,
                        586, 587, 588, 589, 590, 591, 592, 595, 596, 597, 598, 599, 600, 601, 602, 611, 612, 614,
                        615, 616, 617, 618, 603, 604, 605, 607, 608, 619, 620, 621, 622, 623, 624, 625, 626]
 
     rats_to_analyze = [514,
                        519, 520, 521, 522, 532, 533, 534, 535, 536, 537,
-                       558, 561, 562, 565, 568, 575, 576, 577, 578, 579, 580, 581, 582, 585,
-                       586, 587, 588, 589, 590, 591, 592, 595, 596, 597, 598, 599, 600, 601, 602, 611, 612, 614,
-                       615, 616, 618, 603, 604, 605, 607, 608, 619, 620, 621, 622, 623, 624, 625, 626]
+                       558, 561, 562, 565, 568, 576, 578, 579, 581, 582, 585,
+                       586, 587, 589, 591, 595, 596, 598, 599, 600, 611, 612,
+                       615, 616, 603, 604, 605, 607, 608, 619, 620, 621, 622, 623, 624, 625, 626, 597]
+
+    rats_to_analyze = [558, 561, 562, 565, 568, 575, 576, 577, 578, 579, 580, 581, 582, 585,
+                       586, 587, 588, 589, 590, 591, 592, 595, 596, 597, 598, 599, 600, 601, 602, 611, 612, 613, 614,
+                       615, 616, 617, 618, 603, 604, 605, 607, 608, 619, 620, 621, 622, 623, 624, 625, 626,636,637,638,
+                       639,640,641,642,642,646,654,655,658,659,660,661,662,663,664,665,666,667]
 
     # rats_to_analyze = [469]
-    # rats_to_analyze = [692, 694]
-
+    # rats_to_analyze = [619, 620, 621, 622, 623, 624, 625, 626, 636, 637, 638, 639,640,641,642,642,646,654,655,658,659,660,661,662,663,664,665,666,667]
+    # rats_to_analyze = [554]
     ratIDs_to_analyze = ['R{:04d}'.format(rn) for rn in rats_to_analyze]
     gputouse = 0
 
     analyses_to_perform = [
                            # 'crop_calibration_vids',
-                           # 'calibrate_videos',
+                           'calibrate_videos',
                            # 'crop_sr_vids',
                            # 'standard_crop_sr_vids',
                            # 'analyze_sr_vids',
-                           'create_marked_vids',
+                           # 'create_marked_vids',
                            # 'reconstruct_3d'
                            ]
 
@@ -602,21 +610,67 @@ if __name__ == '__main__':
 
     # anipose_config = toml.load(analysis_params['anipose_config_path'])
 
-    # rat_db_fname = analysis_params['rat_db_fnames']['dLight']
-    # rat_df = skilled_reaching_io.read_rat_db(analysis_params['parent_directories']['dLight'], rat_db_fname)
-    # reconstruct_3d.reconstruct_folders_anipose('R0468', analysis_params['parent_directories']['dLight'], 'dLight', rat_df,
-    #                                            anipose_config,
-    #                                            cam_names=analysis_params['cam_names'], filtered=False)
+
+
+
+
+    #
+    # test the 2-sided calibration algorithm
+    test_calibration_xlsx = 'SR_testcalibration_video_session_metadata.xlsx'
+    root_dir = r'X:\data\sr'
+    expt = 'test_calibration'
+    test_calibration_path = os.path.join(root_dir, expt)
+    parent_directories = {expt: {'videos_root_folder': os.path.join(test_calibration_path, 'data'),
+                                  'calibration_vids_parent': os.path.join(test_calibration_path, 'calibration_videos'),
+                                  'calibration_files_parent': os.path.join(test_calibration_path, 'calibration_files')}}
+    test_calibration_xlsx = os.path.join(parent_directories[expt]['videos_root_folder'], test_calibration_xlsx)
+    cal_metadata = pd.read_excel(test_calibration_xlsx)
+    mirror_cal_vid = cal_metadata['cal_vid_name_mirrors'].values[0]
+
+    full_mirror_cal_vid = navigation_utilities.find_mirror_calibration_video(mirror_cal_vid, parent_directories[expt])
+    marked_mirror_vid_name = navigation_utilities.create_marked_calibration_vid_name(full_mirror_cal_vid, new_ext='.mp4')
+    if not os.path.exists(marked_mirror_vid_name):
+        crop_videos.mark_cropped_region(full_mirror_cal_vid, marked_mirror_vid_name, cal_metadata)
+
+    single_camera_vid = cal_metadata['cal_vid_name_camera'].values[0]
+    full_cam_cal_vid_path = navigation_utilities.find_camera_calibration_video(single_camera_vid,
+                                                                               parent_directories[expt])
+    cal_pickle_name = navigation_utilities.create_cam_cal_pickle_name(full_cam_cal_vid_path, parent_directories[expt])
+    # need to get single camera intrinsics
+    cam_board = skilled_reaching_calibration.camera_board_from_df(cal_metadata)
+    if os.path.exists(cal_pickle_name):
+        cam_intrinsics = pd.read_pickle(cal_pickle_name)
+    else:
+        cam_intrinsics = skilled_reaching_calibration.calibrate_single_camera(full_cam_cal_vid_path, cam_board)
+        skilled_reaching_io.write_pickle(cal_pickle_name, cam_intrinsics)
+
+    calibration_pickle_name = navigation_utilities.create_calibration_summary_name(mirror_cal_vid, parent_directories[expt]['calibration_files_parent'])
+    skilled_reaching_calibration.calibrate_2sided_mirror_charuco(full_mirror_cal_vid, cam_intrinsics,
+                                                                 ['dir', 'lm', 'rm'],
+                                                                 parent_directories[expt],
+                                                                 cal_metadata,
+                                                                 calibration_pickle_name)
+    # #
+
+
+
+
+
 
     # use the code below to write a charuco board to a file
-    # ncols = 4
-    # nrows = 6
+    # ncols = 6
+    # nrows = 4
     # square_length = 16
     # marker_length = 12
-    # board = skilled_reaching_calibration.create_charuco(nrows, ncols, square_length, marker_length)
+    # n_aruco_markers = int(np.ceil((ncols * nrows) / 2))
+    # board1_ids = np.array(range(n_aruco_markers))
+    # board2_ids = np.array(range(n_aruco_markers, 2*n_aruco_markers))
+    # board1 = skilled_reaching_calibration.create_charuco(nrows, ncols, square_length, marker_length, ids=board1_ids)
+    # board2 = skilled_reaching_calibration.create_charuco(nrows, ncols, square_length, marker_length, ids=board2_ids)
     # expt = 'dLight'
     # calib_folder = analysis_params['parent_directories'][expt]['calibration_vids_parent']
-    # skilled_reaching_calibration.write_charuco_image(board, 600, calib_folder)
+    # skilled_reaching_calibration.write_charuco_image(board1, 600, calib_folder)
+    # skilled_reaching_calibration.write_charuco_image(board2, 600, calib_folder)
 
     # test_folder = r'\\corexfs.med.umich.edu\SharedX\Neuro-Leventhal\data\sr\dLight\traj_files\R0452\R0452_20230329_sr_ses01'
     # # analyze_3d_recons.analyze_trajectories(test_folder, anipose_config)
@@ -792,7 +846,7 @@ if __name__ == '__main__':
 
             # folders_to_analyze is a dictionary whose keys are the views ('dir', 'lm', 'rm')
             for view in folders_to_analyze.keys():
-                if 'dir' in view:
+                if 'dir' not in view:
                     # take out this if... to avoid skipping direct views
                     continue
                 for crop_folder in folders_to_analyze[view]:

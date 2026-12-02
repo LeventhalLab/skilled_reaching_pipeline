@@ -562,12 +562,14 @@ class CharucoBoard(CalibrationObject):
                  marker_bits=4,
                  dict_size=50,
                  aruco_dict=None,
+                 ids=None,
                  manually_verify=False):
         self.squaresX = squaresX
         self.squaresY = squaresY
         self.square_length = square_length
         self.marker_length = marker_length
         self.manually_verify = manually_verify
+        self.ids = ids
 
         # import aruco only here so that we only require opencv-contrib-python when using ChArUco module
         global aruco
@@ -596,9 +598,13 @@ class CharucoBoard(CalibrationObject):
         self.dictionary = cv2.aruco.getPredefinedDictionary(ARUCO_DICTS[dkey])
 
         if Version(cv2.__version__) >= Version('4.7.0'):
+            if ids is None:
+                n_aruco_markers = np.ceil((squaresX * squaresY) / 2)
+                ids = np.array(range(int(n_aruco_markers)))
+                self.ids = ids
             self.board = cv2.aruco.CharucoBoard((squaresX, squaresY),
                                              square_length, marker_length,
-                                             self.dictionary)
+                                             self.dictionary, ids=ids)
         else:
             self.board = aruco.CharucoBoard_create(squaresX, squaresY,
                                                    square_length, marker_length,
@@ -621,6 +627,9 @@ class CharucoBoard(CalibrationObject):
 
     def get_square_length(self):
         return self.square_length
+
+    def get_ids(self):
+        return self.ids
 
     def get_empty_detection(self):
         return np.copy(self.empty_detection)

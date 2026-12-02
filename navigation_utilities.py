@@ -1801,6 +1801,9 @@ def create_cam_cal_pickle_name(cam_cal_vid_name, parent_directories):
     single_cam_folder = 'single_camera_calibration_{}'.format(cal_metadata['time'].strftime('%Y%m'))
     single_cam_folder = os.path.join(month_folder, single_cam_folder)
 
+    if not os.path.exists(single_cam_folder):
+        os.makedirs(single_cam_folder)
+
     full_pickle_path = os.path.join(single_cam_folder, pickle_name)
 
     return full_pickle_path
@@ -1875,6 +1878,17 @@ def get_ratIDs(parent_directory):
     unique_ratIDs = sorted(list(set(ratIDs)))
 
     return unique_ratIDs
+
+
+def create_marked_calibration_vid_name(calibration_vid, new_ext='.mp4'):
+
+    cal_path, vid_name = os.path.split(calibration_vid)
+    vid_name, _ = os.path.splitext(vid_name)
+
+    marked_vid_name = vid_name + '_cropmarked'+ new_ext
+    marked_vid_name = os.path.join(cal_path, marked_vid_name)
+
+    return marked_vid_name
 
 
 def find_mirror_calibration_video(mirror_cal_vid_name, parent_directories):
@@ -3214,6 +3228,19 @@ def check_for_calibration_csvs(cropped_vid_name, parent_directories):
         csv_list = glob.glob(test_name)
 
         return csv_list
+    # else:
+    #     test_folder_name = '_'.join(('Calibration3views',
+    #                                  'b{:02d}'.format(vid_params['boxnum']),
+    #                                  time_string))
+    #
+    #     test_folder = os.path.join(calibration_vid_folder, test_folder_name)
+    #     if os.path.exists(test_folder):
+    #         # check for csv's
+    #         test_name = 'GridCalibration_*_frame_*.csv'
+    #         test_name = os.path.join(test_folder, test_name)
+    #         csv_list = glob.glob(test_name)
+    #
+    #         return csv_list
     else:
         return []
 

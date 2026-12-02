@@ -282,6 +282,9 @@ def match_dlc_points_from_all_views(h5_list, cam_names, calibration_data, parent
     # find matching files from each view
     num_matched_pts = 0
     for h5_file in h5_list[0]:
+        # for now, hardcode that "snapshot" must be in the h5 name (meaning it's a pytorch not tensorflow analysis)
+        if not 'snapshot' in h5_file:
+            continue
         h5_vid_metadata = navigation_utilities.parse_dlc_output_h5_name(h5_file)
         cropped_session_folder = navigation_utilities.find_rat_cropped_session_folder(h5_vid_metadata, parent_directories)
         _, cropped_session_folder_name = os.path.split(cropped_session_folder)
@@ -295,6 +298,7 @@ def match_dlc_points_from_all_views(h5_list, cam_names, calibration_data, parent
 
             # eliminate the processed versions of the .h5 files from dlc
             view_h5_list = [h5_file for h5_file in view_h5_list if '_el' not in h5_file]
+            view_h5_list = [h5_file for h5_file in view_h5_list if 'snapshot' not in h5_file]
             if len(view_h5_list) == 1:
                 # found exactly one .h5 file to match the one from the direct view
                 h5_group.append(view_h5_list[0])

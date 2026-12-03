@@ -8,6 +8,7 @@ import matplotlib.image as mpimg
 from datetime import datetime
 from scipy.spatial.transform import Rotation as Rot
 from scipy.optimize import least_squares
+from scipy.sparse import lil_matrix
 import plot_utilities
 import crop_videos
 import os
@@ -41,7 +42,8 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
                                     session_row,
                                     calibration_pickle_name,
                                     board_thickness=6.0,   # in mm
-                                    mirrors=['L', 'R']):
+                                    mirrors=['L', 'R'],
+                                    F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
 
     if os.path.exists(calibration_pickle_name):
         calibration_data = pd.read_pickle(calibration_pickle_name)
@@ -84,7 +86,7 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
         K = cam_intrinsics['mtx']
         dist = cam_intrinsics['dist']
         for v in mirrors:
-            m0[v], err = init_mirror(frames, v, K, dist)
+            m0[v], err = init_mirror(frames, v, K, dist, F4=F4)
             print(v, "init reflection-consistency error (deg):", np.median(err))
 
         square_size = mirror_boards['A'].board.getSquareLength()
@@ -92,7 +94,7 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
         T_AB0 = make_T_AB_prior(square_size, board_thickness, Sx, Sy, flip='lr', W=None, H=None, ax=0.0, ay=0.0, bx=0.0,
                                 by=0.0)  # mechanical prior from earlier: R = diag(-1,1,-1), t = [4*SQ, 0, d]
         model = make_T_AB_model("inplane", board_thickness, Sx, Sy, square_size, flip="lr")
-        T_AB, planes, rms, sol = mirror_bundle_adjust(frames, K, dist, T_AB0, m0, model)
+        T_AB, planes, rms, sol = mirror_bundle_adjust(frames, K, dist, T_AB0, m0, model, F4=F4)
 
 
 
@@ -172,7 +174,7 @@ def detect_frame(img, boards, session_row, mirrors=('L', 'R')):
     return out
 
 
-def detect_charuco(gray, board, min_corners=6):
+def detect_charuco(gray, board, min_corners=10):
     det = cv2.aruco.CharucoDetector(board.board)
     ch_corners, ch_ids, _, _ = det.detectBoard(gray)
     if ch_ids is None or len(ch_ids) < min_corners:
@@ -335,32 +337,32 @@ def init_mirror(frames, view, K, dist, F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
     return np.median(ms, axis=0), np.array(rot_err)
 
 
-def init_mirror_merged(frames, view, K, dist, dir_view='dir', F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
-    '''
-
-    :param frames:
-    :param view:
-    :param K:
-    :param dist:
-    :param dir_view:
-    :param F4: F4 Is a 4×4 Reflection That Flips the Board's x Axis
-    :return:
-    '''
-    ms, rot_err = [], []
-    for f in frames:
-        if dir_view in f and view in f and f[dir_view]['side'] == f[view]['side']:
-            T_CS = pnp(f[dir_view]['obj_points'], f[dir_view]['corners_distorted'], K, dist)
-            G = pnp_mirror(f[view]['obj_points'], f[view]['corners_distorted'], K, dist)
-            if T_CS is None or G is None:
-                continue
-            D = G @ F4 @ np.linalg.inv(T_CS)
-            m = 0.5 * D[:3, 3]
-            ms.append(m)
-            # diagnostic: does D's rotation look like a true reflection?
-            n = m / np.linalg.norm(m)
-            H = np.eye(3) - 2 * np.outer(n, n)
-            rot_err.append(np.degrees(Rot.from_matrix(D[:3, :3] @ H).magnitude()))
-    return np.median(ms, axis=0), np.array(rot_err)
+# def init_mirror_merged(frames, view, K, dist, dir_view='dir', F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
+#     '''
+#
+#     :param frames:
+#     :param view:
+#     :param K:
+#     :param dist:
+#     :param dir_view:
+#     :param F4: F4 Is a 4×4 Reflection That Flips the Board's x Axis
+#     :return:
+#     '''
+#     ms, rot_err = [], []
+#     for f in frames:
+#         if dir_view in f and view in f and f[dir_view]['side'] == f[view]['side']:
+#             T_CS = pnp(f[dir_view]['obj_points'], f[dir_view]['corners_distorted'], K, dist)
+#             G = pnp_mirror(f[view]['obj_points'], f[view]['corners_distorted'], K, dist)
+#             if T_CS is None or G is None:
+#                 continue
+#             D = G @ F4 @ np.linalg.inv(T_CS)
+#             m = 0.5 * D[:3, 3]
+#             ms.append(m)
+#             # diagnostic: does D's rotation look like a true reflection?
+#             n = m / np.linalg.norm(m)
+#             H = np.eye(3) - 2 * np.outer(n, n)
+#             rot_err.append(np.degrees(Rot.from_matrix(D[:3, :3] @ H).magnitude()))
+#     return np.median(ms, axis=0), np.array(rot_err)
 
 
 def T_from_p(p): return to_T(p[:3], p[3:6])
@@ -370,7 +372,20 @@ def project_cam(Xc, K, dist):
     uv, _ = cv2.projectPoints(Xc.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), K, dist)
     return uv.reshape(-1, 2)
 
-def init_board_pose(f, T_AB, m, K, dist, dir_view='dir', F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
+def init_board_pose(f, T_AB, m, K, dist, F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
+    """C_T_A for one frame, from whichever view is available."""
+    for v, (side, obj, uv) in f.items():
+        if v == "C":
+            T_CS = pnp(obj, uv, K, dist)
+        else:
+            G = pnp_mirror(obj, uv, K, dist)
+            T_CS = None if G is None else reflection(m[v]) @ G @ F4
+        if T_CS is not None:
+            return T_CS if side == "A" else T_CS @ np.linalg.inv(T_AB)
+    return None
+
+
+def init_board_pose_old(f, T_AB, m, K, dist, dir_view='dir', F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
     """C_T_A for one frame, from whichever view is available."""
     for v in f.keys():
         side = f[v]['side']
@@ -394,24 +409,18 @@ def pnp_all(obj, uv, K, dist):
 
 def frame_rms(f, T_CA, T_AB, D, K, dist):
     errs = []
-    for v in f.keys():
-        side = f[v]['side']
-        obj = f[v]['obj_points']
-        uv = f[v]['corners_distorted']
+    for v, (side, obj, uv) in f.items():
         T = D[v] @ (T_CA if side == "A" else T_CA @ T_AB)
         Xc = (T[:3, :3] @ obj.T + T[:3, 3:]).T
         errs.append(project_cam(Xc, K, dist) - uv)
     return np.sqrt(np.mean(np.concatenate(errs) ** 2))
 
 
-def init_board_pose_best(f, T_AB, m, K, dist, mirrors=("lm", "rm"), dir_view='dir'):
-    D = {dir_view: np.eye(4), **{v: reflection(m[v]) for v in mirrors}}
+def init_board_pose_best(f, T_AB, m, K, dist, mirrors=("L", "R"), F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
+    D = {"C": np.eye(4), **{v: reflection(m[v]) for v in mirrors}}
     best_e, best_T = np.inf, None
-    for v in f.keys():
-        side = f[v]['side']
-        obj = f[v]['obj_points']
-        uv = f[v]['corners_distorted']
-        if v == dir_view:
+    for v, (side, obj, uv) in f.items():
+        if v == "C":
             cands = pnp_all(obj, uv, K, dist)
         else:
             cands = [reflection(m[v]) @ G @ F4
@@ -443,12 +452,18 @@ def self_consistency(frames, K, dist):
 
 def mirror_bundle_adjust(frames, K, dist, T_AB0, m0, T_AB_model,
                          mirrors=("L", "R"), loss="huber", f_scale=1.0,
-                         verbose=2, print_every=25, max_nfev=None):
+                         verbose=2, print_every=25, max_nfev=None,
+                         max_init_px=15.0, F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
     mirrors = tuple(mirrors)
     pack, unpack, nq = T_AB_model
 
     T_AB0c = unpack(pack(T_AB0))
-    T_CA0 = [init_board_pose(f, T_AB0c, m0, K, dist) for f in frames]
+    inits = [init_board_pose_best(f, T_AB0c, m0, K, dist, mirrors, F4=F4) for f in frames]
+    keep = [i for i, (T, e) in enumerate(inits) if T is not None and e < max_init_px]
+    frames = [frames[i] for i in keep]
+    T_CA0 = [inits[i][0] for i in keep]
+    print(f"kept {len(keep)} / {len(inits)} frames (init RMS < {max_init_px} px)")
+    # T_CA0 = [init_board_pose(f, T_AB0c, m0, K, dist) for f in frames]
     keep = [i for i, T in enumerate(T_CA0) if T is not None]
     frames = [frames[i] for i in keep]
     T_CA0 = [T_CA0[i] for i in keep]
@@ -515,66 +530,100 @@ def mirror_bundle_adjust(frames, K, dist, T_AB0, m0, T_AB_model,
            for v, e in per_view.items() if e}
     return T_AB, planes, rms, sol
 
+class Progress:
+    def __init__(self, fun, every=25):
+        self.fun, self.every = fun, every
+        self.n, self.t0, self.best = 0, time.perf_counter(), np.inf
 
-def mirror_bundle_adjust_old(frames, K, dist, T_AB0, m0, T_AB_model, mirrors=("lm", "rm"), loss="huber", f_scale=1.0,
-                         verbose=2, print_every=25, max_nfev=None):
-    pack, unpack, nq = T_AB_model
-    mirrors = tuple(mirrors)
+    def __call__(self, x):
+        r = self.fun(x)
+        self.n += 1
+        rms = np.sqrt(np.mean(r**2))
+        self.best = min(self.best, rms)
+        if self.n == 1 or self.n % self.every == 0:
+            print(f"  eval {self.n:6d} | {time.perf_counter()-self.t0:7.1f} s | "
+                  f"RMS {rms:8.3f} px | best {self.best:8.3f} px", flush=True)
+        return r
 
-    T_AB0c = unpack(pack(T_AB0))
-    T_CA0 = [init_board_pose_best(f, T_AB0c, m0, K, dist) for f in frames]
-    keep = [i for i, T in enumerate(T_CA0) if T is not None]
-    frames = [frames[i] for i in keep]
-    T_CA0 = [T_CA0[i] for i in keep]
-
+def build_sparsity(obs, nq, mirrors):
     nM = len(mirrors)
-    x0 = np.concatenate([pack(T_AB0c)]                       # <--
-                        + [m0[v] for v in mirrors]
-                        + [p_from_T(T) for T in T_CA0])
+    off = nq + 3 * nM
+    n_res = sum(2 * Ph.shape[1] for f in obs for (_, Ph, _) in f.values())
+    n_par = off + 6 * len(obs)
+    A = lil_matrix((n_res, n_par), dtype=int)
+    row = 0
+    for i, f in enumerate(obs):                  # same order as residuals()
+        for v, (side, Ph, _) in f.items():
+            rows = slice(row, row + 2 * Ph.shape[1])
+            if side == "B":
+                A[rows, :nq] = 1
+            if v in mirrors:
+                k = mirrors.index(v)
+                A[rows, nq + 3*k: nq + 3*k + 3] = 1
+            A[rows, off + 6*i: off + 6*i + 6] = 1
+            row += 2 * Ph.shape[1]
+    return A
 
-    # homogeneous object points, precomputed
-    obs = []
-    for f in frames:
-        views = list(f.keys())
-        new_row = {v: (f[v]['side'], np.c_[f[v]['obj_points'], np.ones(len(f[v]['obj_points']))].T, f[v]['corners_distorted']) for v in views}
-        obs.append(new_row)
-    # below is what AI suggested; above is adjusted for anipose formatting
-    # obs = [{v: (s, np.c_[o, np.ones(len(o))].T, uv) for v, (s, o, uv) in f.items()}
-    #        for f in frames]
 
-    def residuals(x, dir_view='dir'):
-        T_AB = unpack(x[:nq])
-        D = {dir_view: np.eye(4)}
-        for k, v in enumerate(mirrors):
-            D[v] = reflection(x[nq + 3*k: nq + 3*k + 3])
-        off = nq + 3 * nM
-        res = []
-        for i, f in enumerate(obs):
-            T_CA = T_from_p(x[off + 6*i: off + 6*i + 6])
-            for v, (side, Ph, uv) in f.items():
-                T_CS = T_CA if side == "A" else T_CA @ T_AB
-                Xc = (D[v] @ T_CS @ Ph)[:3].T
-                res.append((project_cam(Xc, K, dist) - uv).ravel())
-        return np.concatenate(res)
-
-    diagnose(residuals, x0, len(frames))
-    sol = least_squares(residuals, x0, loss="huber", f_scale=1.0, x_scale="jac", verbose=2)
-
-    T_AB = unpack(sol.x[:nq])
-    planes = {}
-    for k, v in enumerate(mirrors):
-        m = sol.x[nq + 3*k: nq + 3*k + 3]
-        planes[v] = (m / np.linalg.norm(m), np.linalg.norm(m))
-
-    # per-view RMS
-    r = sol.fun.reshape(-1, 2)
-    idx, per_view = 0, {v: [] for v in ("C",) + tuple(mirrors)}
-    for f in obs:
-        for v, (_, Ph, _) in f.items():
-            n = Ph.shape[1]
-            per_view[v].append(r[idx: idx + n]); idx += n
-    rms = {v: float(np.sqrt(np.mean(np.concatenate(e)**2))) for v, e in per_view.items() if e}
-    return T_AB, planes, rms, sol
+# def mirror_bundle_adjust_old(frames, K, dist, T_AB0, m0, T_AB_model, mirrors=("lm", "rm"), loss="huber", f_scale=1.0,
+#                          verbose=2, print_every=25, max_nfev=None):
+#     pack, unpack, nq = T_AB_model
+#     mirrors = tuple(mirrors)
+#
+#     T_AB0c = unpack(pack(T_AB0))
+#     T_CA0 = [init_board_pose_best(f, T_AB0c, m0, K, dist) for f in frames]
+#     keep = [i for i, T in enumerate(T_CA0) if T is not None]
+#     frames = [frames[i] for i in keep]
+#     T_CA0 = [T_CA0[i] for i in keep]
+#
+#     nM = len(mirrors)
+#     x0 = np.concatenate([pack(T_AB0c)]                       # <--
+#                         + [m0[v] for v in mirrors]
+#                         + [p_from_T(T) for T in T_CA0])
+#
+#     # homogeneous object points, precomputed
+#     obs = []
+#     for f in frames:
+#         views = list(f.keys())
+#         new_row = {v: (f[v]['side'], np.c_[f[v]['obj_points'], np.ones(len(f[v]['obj_points']))].T, f[v]['corners_distorted']) for v in views}
+#         obs.append(new_row)
+#     # below is what AI suggested; above is adjusted for anipose formatting
+#     # obs = [{v: (s, np.c_[o, np.ones(len(o))].T, uv) for v, (s, o, uv) in f.items()}
+#     #        for f in frames]
+#
+#     def residuals(x, dir_view='dir'):
+#         T_AB = unpack(x[:nq])
+#         D = {dir_view: np.eye(4)}
+#         for k, v in enumerate(mirrors):
+#             D[v] = reflection(x[nq + 3*k: nq + 3*k + 3])
+#         off = nq + 3 * nM
+#         res = []
+#         for i, f in enumerate(obs):
+#             T_CA = T_from_p(x[off + 6*i: off + 6*i + 6])
+#             for v, (side, Ph, uv) in f.items():
+#                 T_CS = T_CA if side == "A" else T_CA @ T_AB
+#                 Xc = (D[v] @ T_CS @ Ph)[:3].T
+#                 res.append((project_cam(Xc, K, dist) - uv).ravel())
+#         return np.concatenate(res)
+#
+#     diagnose(residuals, x0, len(frames))
+#     sol = least_squares(residuals, x0, loss="huber", f_scale=1.0, x_scale="jac", verbose=2)
+#
+#     T_AB = unpack(sol.x[:nq])
+#     planes = {}
+#     for k, v in enumerate(mirrors):
+#         m = sol.x[nq + 3*k: nq + 3*k + 3]
+#         planes[v] = (m / np.linalg.norm(m), np.linalg.norm(m))
+#
+#     # per-view RMS
+#     r = sol.fun.reshape(-1, 2)
+#     idx, per_view = 0, {v: [] for v in ("C",) + tuple(mirrors)}
+#     for f in obs:
+#         for v, (_, Ph, _) in f.items():
+#             n = Ph.shape[1]
+#             per_view[v].append(r[idx: idx + n]); idx += n
+#     rms = {v: float(np.sqrt(np.mean(np.concatenate(e)**2))) for v, e in per_view.items() if e}
+#     return T_AB, planes, rms, sol
 
 
 def diagnose(residuals, x0, n_frames):

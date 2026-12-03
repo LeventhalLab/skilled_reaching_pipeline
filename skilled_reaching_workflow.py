@@ -614,7 +614,6 @@ if __name__ == '__main__':
 
 
 
-    #
     # test the 2-sided calibration algorithm
     test_calibration_xlsx = 'SR_testcalibration_video_session_metadata.xlsx'
     root_dir = r'X:\data\sr'
@@ -650,7 +649,7 @@ if __name__ == '__main__':
                                                                  parent_directories[expt],
                                                                  cal_metadata,
                                                                  calibration_pickle_name)
-    # #
+
 
 
 

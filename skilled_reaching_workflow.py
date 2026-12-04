@@ -583,7 +583,7 @@ if __name__ == '__main__':
 
     # rats_to_analyze = [469]
     # rats_to_analyze = [619, 620, 621, 622, 623, 624, 625, 626, 636, 637, 638, 639,640,641,642,642,646,654,655,658,659,660,661,662,663,664,665,666,667]
-    # rats_to_analyze = [554]
+    rats_to_analyze = [646, 654, 655,658,659,660,661,662,663,664,665,666,667]
     ratIDs_to_analyze = ['R{:04d}'.format(rn) for rn in rats_to_analyze]
     gputouse = 0
 
@@ -649,8 +649,6 @@ if __name__ == '__main__':
                                                                  parent_directories[expt],
                                                                  cal_metadata,
                                                                  calibration_pickle_name)
-
-
 
 
 

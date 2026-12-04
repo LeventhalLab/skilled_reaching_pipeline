@@ -8,7 +8,7 @@ import matplotlib.image as mpimg
 from datetime import datetime
 from scipy.spatial.transform import Rotation as Rot
 from scipy.optimize import least_squares
-from scipy.sparse import lil_matrix
+from scipy.sparse import lil_matrix, hstack, csr_matrix, vstack
 import plot_utilities
 import crop_videos
 import os
@@ -94,9 +94,69 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
         T_AB0 = make_T_AB_prior(square_size, board_thickness, Sx, Sy, flip='lr', W=None, H=None, ax=0.0, ay=0.0, bx=0.0,
                                 by=0.0)  # mechanical prior from earlier: R = diag(-1,1,-1), t = [4*SQ, 0, d]
         model = make_T_AB_model("inplane", board_thickness, Sx, Sy, square_size, flip="lr")
-        T_AB, planes, rms, sol = mirror_bundle_adjust(frames, K, dist, T_AB0, m0, model, F4=F4)
+
+        # --- Stage 1: plane-only mirrors, fixed intrinsics ---
+        T_AB1, planes1, rms1, sol1, fr1, _ = mirror_bundle_adjust(
+            frames, K, dist, T_AB0, m0, model,
+            extra_views=(), max_nfev=300)
+        print("stage 1 RMS:", rms1)
+
+        # --- Stage 2: same frames, add per-mirror scale + offset ---
+        nq = model[2]
+        sL = fit_mirror_extended(fr1, sol1, model, "L", K, dist, mirrors=mirrors, fit_scale=True, fit_offset=True)
+        sR = fit_mirror_extended(fr1, sol1, model, "R", K, dist, mirrors=mirrors, fit_scale=True, fit_offset=True)
+
+        x_alt = np.r_[sol1.x, sL.x[3:6], sR.x[3:6]]  # extras: s, du, dv for L then R
+        x_alt[nq:nq + 3] = sL.x[:3]  # L plane from the fixed-pose fit
+        x_alt[nq + 3:nq + 6] = sR.x[:3]  # R plane from the fixed-pose fit
+
+        T_AB2b, planes2b, rms2b, sol2b, fr2b, extras2b = mirror_bundle_adjust(
+            fr1, K, dist, T_AB1, m_from(planes1), model,
+            extra_views=mirrors, x_init=x_alt,
+            max_init_px=np.inf, max_nfev=500,
+            tr_options={"atol": 1e-10, "btol": 1e-10})
+
+        print(sol2b.message)
+        print("stage 2b RMS:", rms2b)
+        print("cost: stage 2 =", sol2.cost, " stage 2b =", sol2b.cost)
+        for v, (s, du, dv) in extras2b.items():
+            print(f"{v}: s={s:.5f}, du={du:.2f}, dv={dv:.2f}")
 
 
+
+        x_init = np.r_[sol1.x, np.tile([1.0, 0.0, 0.0], len(mirrors))]
+        T_AB2, planes2, rms2, sol2, fr2, extras2 = mirror_bundle_adjust(
+            fr1, K, dist, T_AB1, m_from(planes1), model,
+            extra_views=mirrors, x_init=x_init,
+            max_init_px=np.inf, max_nfev=300)
+        print("stage 2 RMS:", rms2)
+        for v, (s, du, dv) in extras2.items():
+            print(f"{v}: s={s:.5f}, du={du:.2f}, dv={dv:.2f}")
+        extra_param_report(sol2, mirrors, len(sol2.x) - 3 * len(mirrors), nq=model[2])
+
+        # --- Stage 3: prune genuine outliers, final solve ---
+        clean = prune_corners(fr2, sol2, thresh_px=3.0, n_prior=3 * len(mirrors)) # must skip the last 3*len(MIRRORS) prior entries
+        T_ABf, planesf, rmsf, solf, frf, extrasf = mirror_bundle_adjust(
+            clean, K, dist, T_AB2, m_from(planes2), model,
+            extra_views=MIRRORS, loss="linear",
+            tr_options={"atol": 1e-12, "btol": 1e-12},
+            max_init_px=np.inf, max_nfev=200)
+        print("final RMS:", rmsf, "\nextras:", extrasf)
+
+
+        # # --- Warm-start check: does a second solve still move the parameters? ---
+        # s1 = summarize_solution(T_AB, planes)
+        #
+        # T_AB2, planes2, rms2, sol2, fr2 = mirror_bundle_adjust(
+        #     frames_used, K, dist, T_AB, m_from(planes), model,
+        #     x_init=sol.x, max_init_px=np.inf, max_nfev=300)
+        #
+        # s2 = summarize_solution(T_AB2, planes2)
+        # for k in s1:
+        #     print(f"{k:>10}: {np.round(s1[k], 4)}  ->  {np.round(s2[k], 4)}")
+        # ang = {v: np.degrees(np.arccos(np.clip(planes[v][0] @ planes2[v][0], -1, 1)))
+        #        for v in planes}
+        # print("mirror normal change (deg):", ang)
 
         if 'all_rows' not in calibration_data.keys():
             all_rows = get_rows_cropped_2sided_vids(calibration_vid, cam_intrinsics, mirror_boards, parent_directories, cgroup, session_row)
@@ -125,6 +185,15 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
         model = make_T_AB_model("inplane", board_thickness, Sx, Sy, square_size, flip="lr")
         T_AB, planes, rms, sol = mirror_bundle_adjust(merged, cam_intrinsics['mtx'], cam_intrinsics['dist'], T_AB0, m0, model)
 
+        NAMES = {"C": "dir", "L": "lm", "R": "rm"}   # match your video names
+        cams = [
+            make_anipose_camera(NAMES["C"], K, dist, ROIS["C"]),
+            make_anipose_camera(NAMES["L"], K, dist, ROIS["L"], planes_f["L"]),
+            make_anipose_camera(NAMES["R"], K, dist, ROIS["R"], planes_f["R"]),
+        ]
+        # cgroup = CameraGroup(cams)
+        # cgroup.dump("calibration.toml")
+
             # for i, (row, cam) in enumerate(zip(all_rows, cgroup.cameras)):
             #     # need to make sure the cameras are in the right order; this should have been checked in the code above
             #     all_rows[i] = checkerboard_estimate_pose_rows(cam, row, mirror_board)
@@ -136,6 +205,177 @@ def calibrate_2sided_mirror_charuco(calibration_vid,
                                                                         parent_directories, session_row,
                                                                         calibration_pickle_name, is2sided=is2sided,
                                                                         full_calib_vid_name=full_calib_vid_name)
+
+
+def fit_mirror_extended(frames_used, sol, model, view, K, dist, mirrors=("L", "R"),
+                        fit_scale=True, fit_offset=True):
+    pack, unpack, nq = model
+    x = sol.x
+    T_AB = unpack(x[:nq])
+    k = mirrors.index(view)
+    m0 = x[nq + 3*k: nq + 3*k + 3]
+    off = nq + 3 * len(mirrors)
+
+    Xs, UVs = [], []
+    for i, f in enumerate(frames_used):
+        if view not in f:
+            continue
+        side, obj, uv = f[view]
+        T_CA = T_from_p(x[off + 6*i: off + 6*i + 6])
+        T_CS = T_CA if side == "A" else T_CA @ T_AB
+        Xs.append((T_CS[:3, :3] @ obj.T + T_CS[:3, 3:]).T)
+        UVs.append(uv)
+    X, UV = np.vstack(Xs), np.vstack(UVs)
+
+    def res(q):
+        D = reflection(q[:3])
+        s = q[3] if fit_scale else 1.0
+        du, dv = (q[4], q[5]) if fit_offset else (0.0, 0.0)
+        Ks = K.copy(); Ks[0, 0] *= s; Ks[1, 1] *= s
+        Xc = (D[:3, :3] @ X.T + D[:3, 3:]).T
+        return (project_cam(Xc, Ks, dist) + [du, dv] - UV).ravel()
+
+    q0 = np.r_[m0, 1.0, 0.0, 0.0]
+    r0 = res(q0)
+    s = least_squares(res, q0, loss="huber", f_scale=1.0, x_scale="jac")
+    print(f"{view} (scale={fit_scale}, offset={fit_offset}): "
+          f"RMS {np.sqrt(np.mean(r0**2)):.3f} -> {np.sqrt(np.mean(s.fun**2)):.3f} px | "
+          f"scale {s.x[3]:.4f}, offset ({s.x[4]:.2f}, {s.x[5]:.2f}) px, "
+          f"d {np.linalg.norm(s.x[:3]):.1f} mm")
+    return s
+
+
+def extra_param_report(sol, extra_views, e_off, mirrors=("L", "R"), nq=3):
+    J = sol.jac.toarray() if hasattr(sol.jac, "toarray") else sol.jac
+    n_prior = 3 * len(extra_views)
+    dof = max(len(sol.fun) - n_prior - len(sol.x), 1)
+    sigma2 = np.sum(sol.fun[:-n_prior] ** 2) / dof        # reprojection noise variance
+    cov = np.linalg.pinv(J.T @ J) * sigma2
+    sd = np.sqrt(np.diag(cov))
+    corr = cov / np.outer(sd, sd)
+    for k, v in enumerate(extra_views):
+        j = e_off + 3 * k
+        mi = nq + 3 * mirrors.index(v)                    # this mirror's plane params
+        print(f"{v}: s = {sol.x[j]:.5f} ± {sd[j]:.5f}, "
+              f"du = {sol.x[j+1]:.1f} ± {sd[j+1]:.1f} px, "
+              f"dv = {sol.x[j+2]:.1f} ± {sd[j+2]:.1f} px")
+        print(f"   max |corr| of du with plane params: "
+              f"{np.abs(corr[j+1, mi:mi+3]).max():.3f}")
+
+
+def fit_general_mirror(frames_used, sol, model, view="L", mirrors=("L", "R")):
+    """
+    frames_used, sol: a MATCHING pair from the same mirror_bundle_adjust call.
+    Refits one mirror view with a general 6-DOF reflected transform,
+    holding all board poses and A_T_B fixed at the solution.
+    """
+    pack, unpack, nq = model
+    x = sol.x
+    T_AB = unpack(x[:nq])
+    k = mirrors.index(view)
+    D0 = reflection(x[nq + 3*k: nq + 3*k + 3])
+    off = nq + 3 * len(mirrors)
+
+    # Board corners in the real-camera frame, for every frame where this view saw a face
+    Xs, UVs = [], []
+    for i, f in enumerate(frames_used):
+        if view not in f:
+            continue
+        side, obj, uv = f[view]
+        T_CA = T_from_p(x[off + 6*i: off + 6*i + 6])
+        T_CS = T_CA if side == "A" else T_CA @ T_AB
+        Xs.append((T_CS[:3, :3] @ obj.T + T_CS[:3, 3:]).T)
+        UVs.append(uv)
+    X, UV = np.vstack(Xs), np.vstack(UVs)
+
+    def res(q):
+        E = T_from_p(q) @ F4                 # proper rigid transform times a flip
+        Xc = (E[:3, :3] @ X.T + E[:3, 3:]).T
+        return (project_cam(Xc, K, dist) - UV).ravel()
+
+    q0 = p_from_T(D0 @ F4)                  # start exactly at the plane solution
+    r_plane = res(q0)
+    s = least_squares(res, q0, loss="huber", f_scale=1.0)
+
+    rms_plane = np.sqrt(np.mean(r_plane**2))
+    rms_gen = np.sqrt(np.mean(s.fun**2))
+    med_plane = np.median(np.linalg.norm(r_plane.reshape(-1, 2), axis=1))
+    med_gen = np.median(np.linalg.norm(s.fun.reshape(-1, 2), axis=1))
+
+    # How far is the best general transform from a pure reflection?
+    E = T_from_p(s.x) @ F4
+    w = np.linalg.eigvalsh((E[:3, :3] + E[:3, :3].T) / 2)
+
+    print(f"{view}: {len(UV)} corners")
+    print(f"  plane   RMS {rms_plane:.3f} px, median corner error {med_plane:.3f} px")
+    print(f"  general RMS {rms_gen:.3f} px, median corner error {med_gen:.3f} px")
+    print(f"  symmetric-part eigenvalues (pure reflection = -1, 1, 1): {np.round(w, 4)}")
+    return s
+
+
+def prune_corners(frames_used, sol, thresh_px=3.0, n_prior=0):
+    fun = sol.fun[:len(sol.fun) - n_prior] if n_prior else sol.fun
+    r = fun.reshape(-1, 2)
+    err = np.linalg.norm(r, axis=1)
+    out, idx = [], 0
+    total, dropped = {}, {}
+    for f in frames_used:
+        g = {}
+        for v, (side, obj, uv) in f.items():
+            n = len(obj)
+            ok = err[idx:idx + n] < thresh_px
+            idx += n
+            total[v] = total.get(v, 0) + n
+            dropped[v] = dropped.get(v, 0) + int((~ok).sum())
+            if ok.sum() >= 6 and well_spread(obj[ok]):
+                g[v] = (side, obj[ok], uv[ok])
+        if len(g) >= 2:
+            out.append(g)
+    assert idx == len(err), "frames and sol don't match"
+    for v in total:
+        print(f"{v}: dropped {dropped[v]} / {total[v]} corners "
+              f"({100 * dropped[v] / total[v]:.1f}%)")
+    print(f"{len(out)} / {len(frames_used)} frames remain")
+    return out
+
+
+def virtual_camera(n, d):
+    H = np.eye(3) - 2 * np.outer(n, n)
+    T = np.eye(4)
+    T[:3, :3] = H @ np.diag([-1.0, 1.0, 1.0])
+    T[:3, 3] = 2 * d * n
+    return T            # C_T_V for the flipped-crop virtual camera
+
+
+Fc = np.diag([-1.0, 1.0, 1.0])
+
+def make_anipose_camera(name, K, dist, roi, plane=None):
+    """
+    name : camera name; must match what anipose parses from your video filenames
+    roi  : (x0, y0, w, h) of the coordinates your 2D keypoints are in
+           (use (0, 0, W, H) if keypoints are in full-frame coordinates)
+    plane: None for the direct view, or (n, d) for a mirror
+    """
+    x0, y0, w, h = roi
+    Kc = np.array(K, float).copy()
+    Kc[0, 2] -= x0
+    Kc[1, 2] -= y0
+    dc = np.ravel(dist).astype(float).copy()
+
+    if plane is None:
+        R, t = np.eye(3), np.zeros(3)
+    else:
+        n, d = plane
+        n = np.asarray(n, float)
+        H = np.eye(3) - 2 * np.outer(n, n)
+        R = Fc @ H
+        t = Fc @ (2 * d * n)
+        Kc[0, 0] *= -1          # fx -> -fx
+        Kc[0, 1] *= -1          # skew (normally 0)
+        dc[3] *= -1             # p2 -> -p2
+
+    rvec = cv2.Rodrigues(R)[0].ravel()
+    return Camera(name=name, size=(w, h), matrix=Kc, dist=dc, rvec=rvec, tvec=t)
 
 
 def read_calibration_frames(calibration_vid):
@@ -174,13 +414,32 @@ def detect_frame(img, boards, session_row, mirrors=('L', 'R')):
     return out
 
 
-def detect_charuco(gray, board, min_corners=10):
+def well_spread(obj, min_ratio=0.2):
+    """Reject near-collinear corner sets using the ratio of principal extents."""
+    P = obj[:, :2] - obj[:, :2].mean(axis=0)
+    s = np.linalg.svd(P, compute_uv=False)
+    return len(s) == 2 and s[1] / s[0] >= min_ratio
+
+
+def detect_charuco(gray, board, min_corners=8):
     det = cv2.aruco.CharucoDetector(board.board)
     ch_corners, ch_ids, _, _ = det.detectBoard(gray)
     if ch_ids is None or len(ch_ids) < min_corners:
         return None
     obj, img = board.board.matchImagePoints(ch_corners, ch_ids)
-    return obj.reshape(-1, 3), img.reshape(-1, 2)
+    obj, img = obj.reshape(-1, 3), img.reshape(-1, 2)
+    if not well_spread(obj):
+        return None
+    return obj, img
+
+
+# def detect_charuco(gray, board, min_corners=10):
+#     det = cv2.aruco.CharucoDetector(board.board)
+#     ch_corners, ch_ids, _, _ = det.detectBoard(gray)
+#     if ch_ids is None or len(ch_ids) < min_corners:
+#         return None
+#     obj, img = board.board.matchImagePoints(ch_corners, ch_ids)
+#     return obj.reshape(-1, 3), img.reshape(-1, 2)
 
 def detect_view(img, view, boards, ROIS, mirrors=('L', 'R')):
     """Returns (side, obj_pts, img_pts_FULL_IMAGE) or None."""
@@ -453,82 +712,133 @@ def self_consistency(frames, K, dist):
 def mirror_bundle_adjust(frames, K, dist, T_AB0, m0, T_AB_model,
                          mirrors=("L", "R"), loss="huber", f_scale=1.0,
                          verbose=2, print_every=25, max_nfev=None,
-                         max_init_px=15.0, F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
-    mirrors = tuple(mirrors)
-    pack, unpack, nq = T_AB_model
+                         max_init_px=15.0, tr_solver='lsmr',
+                         x_init=None, tr_options=None, extra_views=("L", "R"),
+                         sigma_s=0.02, sigma_o=20.0,
+                         F4=np.diag([-1.0, 1.0, 1.0, 1.0])):
 
+    mirrors = tuple(mirrors)
+    extra_views = tuple(extra_views)
+    pack, unpack, nq = T_AB_model
+    nM = len(mirrors)
+    nE = 3 * len(extra_views)
+
+    # ---------- initialization of board poses ----------
     T_AB0c = unpack(pack(T_AB0))
     inits = [init_board_pose_best(f, T_AB0c, m0, K, dist, mirrors, F4=F4) for f in frames]
     keep = [i for i, (T, e) in enumerate(inits) if T is not None and e < max_init_px]
+    print(f"kept {len(keep)} / {len(frames)} frames (init RMS < {max_init_px} px)")
     frames = [frames[i] for i in keep]
     T_CA0 = [inits[i][0] for i in keep]
-    print(f"kept {len(keep)} / {len(inits)} frames (init RMS < {max_init_px} px)")
-    # T_CA0 = [init_board_pose(f, T_AB0c, m0, K, dist) for f in frames]
-    keep = [i for i, T in enumerate(T_CA0) if T is not None]
-    frames = [frames[i] for i in keep]
-    T_CA0 = [T_CA0[i] for i in keep]
 
-    nM = len(mirrors)
+    # ---------- parameter vector layout ----------
+    # [ A_T_B (nq) | mirror planes (3*nM) | board poses (6*nF) | extras (3*len(extra_views)) ]
+    off = nq + 3 * nM  # start of board poses
     x0 = np.concatenate([pack(T_AB0c)]
                         + [m0[v] for v in mirrors]
-                        + [p_from_T(T) for T in T_CA0])
+                        + [p_from_T(T) for T in T_CA0]
+                        + [np.tile([1.0, 0.0, 0.0], len(extra_views))])
+    e_off = len(x0) - nE                                 # start of extras (s, du, dv per view)
+
+    if x_init is not None:
+        if len(x_init) != len(x0):
+            raise ValueError(f"x_init has {len(x_init)} params, expected {len(x0)}")
+        x0 = np.asarray(x_init, float).copy()
 
     obs = [{v: (s, np.c_[o, np.ones(len(o))].T, uv) for v, (s, o, uv) in f.items()}
            for f in frames]
 
+    # ---------- per-view intrinsics (defined BEFORE residuals) ----------
+    def view_cam(x, v):
+        if v in extra_views:
+            j = e_off + 3 * extra_views.index(v)
+            s, du, dv = x[j:j + 3]
+            Kv = K.copy()
+            Kv[0, 0] *= s
+            Kv[1, 1] *= s
+            return Kv, np.array([du, dv])
+        return K, np.zeros(2)
+
+    # ---------- residual function ----------
     def residuals(x):
         T_AB = unpack(x[:nq])
         D = {"C": np.eye(4)}
         for k, v in enumerate(mirrors):
             D[v] = reflection(x[nq + 3*k: nq + 3*k + 3])
-        off = nq + 3 * nM
         res = []
         for i, f in enumerate(obs):
             T_CA = T_from_p(x[off + 6*i: off + 6*i + 6])
             for v, (side, Ph, uv) in f.items():
                 T_CS = T_CA if side == "A" else T_CA @ T_AB
                 Xc = (D[v] @ T_CS @ Ph)[:3].T
-                res.append((project_cam(Xc, K, dist) - uv).ravel())
+                Kv, o = view_cam(x, v)                                  # <-- HERE
+                res.append((project_cam(Xc, Kv, dist) + o - uv).ravel())  # <-- HERE
+        for k, v in enumerate(extra_views):                             # weak priors
+            j = e_off + 3 * k
+            s, du, dv = x[j:j + 3]
+            res.append(np.array([(s - 1.0) / sigma_s, du / sigma_o, dv / sigma_o]))
         return np.concatenate(res)
 
-    # --- diagnostics before solving ---                              # <--
-    r0 = diagnose(residuals, x0, len(obs))
-    idx = 0
-    print("frames with worst initial error:")
-    frame_rms = []
-    for i, f in enumerate(obs):
-        n = sum(2 * Ph.shape[1] for (_, Ph, _) in f.values())
-        frame_rms.append((np.sqrt(np.mean(r0[idx:idx+n]**2)), keep[i],
-                          {v: s for v, (s, _, _) in f.items()}))
-        idx += n
-    for e, i, sides in sorted(frame_rms, reverse=True)[:5]:
-        print(f"  frame {i:4d}: {e:8.2f} px  {sides}")
+    # ---------- sparsity pattern ----------
+    A = build_sparsity(obs, nq, mirrors)                 # reprojection rows x non-extra params
+    if nE:
+        E = lil_matrix((A.shape[0], nE), dtype=int)      # extras columns for reprojection rows
+        row = 0
+        for f in obs:
+            for v, (side, Ph, _) in f.items():
+                n = 2 * Ph.shape[1]
+                if v in extra_views:
+                    j = 3 * extra_views.index(v)
+                    E[row:row + n, j:j + 3] = 1
+                row += n
+        A = hstack([A.tocsr(), E.tocsr()])
+        P = lil_matrix((nE, A.shape[1]), dtype=int)      # prior rows
+        for j in range(nE):
+            P[j, e_off + j] = 1
+        A = vstack([A, P.tocsr()]).tolil()
 
-    A = build_sparsity(obs, nq, mirrors)                             # <--
-    fun = Progress(residuals, every=print_every)                     # <--
-
+    # ---------- solve ----------
+    fun = Progress(residuals, every=print_every)
     t0 = time.perf_counter()
-    sol = least_squares(fun, x0, jac_sparsity=A, tr_solver="lsmr",   # <--
+    sol = least_squares(fun, x0, jac_sparsity=A, tr_solver="lsmr",
+                        tr_options=tr_options or {},
                         loss=loss, f_scale=f_scale, x_scale="jac",
-                        verbose=verbose, max_nfev=max_nfev)
-    print(f"done in {time.perf_counter()-t0:.1f} s, {fun.n} evaluations, "
-          f"status: {sol.message}")
+                        ftol=1e-6, verbose=verbose, max_nfev=max_nfev)
+    print(f"done in {time.perf_counter() - t0:.1f} s, status: {sol.message}")
 
+    # ---------- unpack results ----------
     T_AB = unpack(sol.x[:nq])
     planes = {}
     for k, v in enumerate(mirrors):
         m = sol.x[nq + 3*k: nq + 3*k + 3]
         planes[v] = (m / np.linalg.norm(m), np.linalg.norm(m))
+    extras = {v: sol.x[e_off + 3*k: e_off + 3*k + 3] for k, v in enumerate(extra_views)}
 
-    r = sol.fun.reshape(-1, 2)
+    # per-view RMS, excluding the prior residuals at the end
+    r = sol.fun[:len(sol.fun) - nE].reshape(-1, 2)
     idx, per_view = 0, {v: [] for v in ("C",) + mirrors}
     for f in obs:
         for v, (_, Ph, _) in f.items():
             n = Ph.shape[1]
-            per_view[v].append(r[idx: idx + n]); idx += n
-    rms = {v: float(np.sqrt(np.mean(np.concatenate(e)**2)))
+            per_view[v].append(r[idx:idx + n]); idx += n
+    rms = {v: float(np.sqrt(np.mean(np.concatenate(e) ** 2)))
            for v, e in per_view.items() if e}
-    return T_AB, planes, rms, sol
+
+    return T_AB, planes, rms, sol, frames, extras
+
+
+def m_from(planes):
+    """Convert {view: (n, d)} back into the {view: m} form the solver uses."""
+    return {v: n * d for v, (n, d) in planes.items()}
+
+def summarize_solution(T_AB, planes):
+    th = np.degrees(np.arctan2(T_AB[1, 0], -T_AB[0, 0]))
+    out = {"theta_deg": th, "tx_mm": T_AB[0, 3], "ty_mm": T_AB[1, 3]}
+    for v, (n, d) in planes.items():
+        out[f"{v}_d_mm"] = d
+        out[f"{v}_n"] = n
+    return out
+
 
 class Progress:
     def __init__(self, fun, every=25):
